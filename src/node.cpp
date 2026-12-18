@@ -202,18 +202,23 @@ class Node : public rclcpp::Node {
     RCLCPP_INFO(
         get_logger(),
         "[TRACK] %s scale=%d features(L/R/M)=%d/%d/%d visual=%d stereo=%d "
+        "used(L/R/M)=%d/%d/%d plane_visual=%d blank(L/R/M)=%d/%d/%d "
         "candidates=%d (%s) ToF=%d/64 inliers=%d (%s) imu_mask=0x%02x clips=%d",
         filter.health().c_str(), int(filter.scale), s.features[0],
         s.features[1], s.features[2], s.visual_tracks, s.visual_stereo,
+        s.visual_by_camera[0], s.visual_by_camera[1], s.visual_by_camera[2],
+        s.visual_plane, int(s.blank[0]), int(s.blank[1]), int(s.blank[2]),
         s.visual_candidates, s.visual_result.c_str(), s.tof_valid,
         s.tof_inliers, s.tof_result.c_str(), s.mask, s.clips);
     if (filter.ready && filter.scale && (filter.health() != "TRACKING")) {
-      RCLCPP_WARN(get_logger(),
-                  "[HEALTH] fusion ages(s) visual=%.3f metric=%.3f imu=%.3f "
-                  "tof=%.3f pos_variance_sum=%.4f pending_impact=%d",
-                  filter.t - s.visual, filter.t - s.metric, filter.t - s.imu,
-                  filter.t - s.tof, filter.output.P.block<3, 3>(3, 3).trace(),
-                  int(filter.output.jump.size() != 0));
+      RCLCPP_WARN(
+          get_logger(),
+          "[HEALTH] fusion ages(s) visual=%.3f metric=%.3f imu=%.3f "
+          "tof=%.3f plane_metric=%.3f pos_variance_sum=%.4f pending_impact=%d",
+          filter.t - s.visual, filter.t - s.metric, filter.t - s.imu,
+          filter.t - s.tof, filter.t - s.plane_metric,
+          filter.output.P.block<3, 3>(3, 3).trace(),
+          int(filter.output.jump.size() != 0));
     }
     RCLCPP_INFO(
         get_logger(),
@@ -415,6 +420,8 @@ class Node : public rclcpp::Node {
         << " confirmed=" << s.confirmed << " rejected=" << s.rejected
         << " uncertain=" << s.uncertain << " score=" << s.score
         << " late=" << late << " reset_id=" << resets << " imu_mask=" << s.mask
+        << " plane_visual=" << s.visual_plane
+        << " mono_used=" << s.visual_by_camera[2]
         << " age_left=" << f.t - s.camera_time[0]
         << " age_right=" << f.t - s.camera_time[1]
         << " age_mono=" << f.t - s.camera_time[2] << " age_imu=" << f.t - s.imu

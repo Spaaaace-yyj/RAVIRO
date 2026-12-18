@@ -7,14 +7,48 @@ struct View {
   const Clone *pose;
   Eigen::Vector2d pixel;
 };
+// The plane is a correlated state variable, never a fixed depth image.
+// Only associate a co-visible point if it lies inside the ToF ray footprint
+// and reprojection agrees throughout the track. This is a local coplanarity
+// hypothesis, not a known correspondence between a camera pixel and a ray.
+bool planeSeed(const Estimate &s, const std::array<Camera, 4> &cams,
+               const std::vector<View> &views, V &X) {
+  const auto &tof = cams[3];
+  const auto &v = views.front();
+  const auto &c = *v.c;
+  if (!(tof.fx > 0 && tof.fy > 0) || c.rot.col(2).dot(tof.rot.col(2)) < .8)
+    return false;
+  V o = v.pose->p + v.pose->rot * c.p;
+  V ray = v.pose->rot * c.rot * c.ray(v.pixel.x(), v.pixel.y());
+  double denom = s.n.dot(ray);
+  if (std::abs(denom) < .25)
+    return false;
+  double depth = -(s.n.dot(o) + s.d) / denom;
+  if (!(depth > .07 && depth < 4.))
+    return false;
+  X = o + ray * depth;
+  for (const auto &view : views) {
+    V q = tof.rot.transpose() *
+          (view.pose->rot.transpose() * (X - view.pose->p) - tof.p);
+    if (!(q.z() > .07 && q.norm() < 4.))
+      return false;
+    double u = tof.fx * q.x() / q.z() + tof.cx;
+    double y = tof.fy * q.y() / q.z() + tof.cy;
+    // Stay within the interior of the 8x8 measured field.
+    if (u < .5 || u > 6.5 || y < .5 || y > 6.5)
+      return false;
+  }
+  return true;
+}
 bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
-            const Track &tr, M &H, D &z, bool &stereo) {
+            const Track &tr, M &H, D &z, bool &stereo, bool &on_plane,
+            bool allow_plane, double pixel_sigma) {
   if (tr.size() < 3 || tr.front().t == tr.back().t)
     return false;
   std::vector<View> views;
   R A = R::Zero();
   V b = V::Zero();
-  stereo = false;
+  stereo = on_plane = false;
   for (auto &u : tr) {
     auto it = std::find_if(s.poses.begin(), s.poses.end(),
                            [&](auto &p) { return p.t == u.t; });
@@ -33,10 +67,22 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
     if (u.camera != tr.front().camera)
       stereo = true;
   }
-  if (A.determinant() < 1e-6 * views.size() * views.size() * views.size())
-    return false;
-  V X = A.ldlt().solve(b);
-  const int m = 2 * int(views.size()), n = s.P.cols();
+  // Near hover temporal rays are almost parallel. A plane provides a
+  // physical depth constraint for co-visible monocular observations.
+  const bool triangulable =
+      A.determinant() >= 1e-6 * views.size() * views.size() * views.size();
+  V X;
+  double span = (views.front().pose->p - views.back().pose->p).norm();
+  if (!stereo && allow_plane && (!triangulable || span < .08) &&
+      planeSeed(s, cams, views, X)) {
+    on_plane = true;
+  } else {
+    if (!triangulable)
+      return false;
+    X = A.ldlt().solve(b);
+  }
+  const int pixels = 2 * int(views.size());
+  const int m = pixels + int(on_plane), n = s.P.cols();
   M G(m, 3), J = M::Zero(m, n);
   D r(m);
   for (int iter = 0; iter < 4; iter++) {
@@ -58,14 +104,28 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
           view.pixel - Eigen::Vector2d(c.fx * x + c.cx, c.fy * v + c.cy);
       row += 2;
     }
+    if (on_plane) {
+      // Soft surface membership. The normal/offset uncertainty remains in P;
+      // 6 cm is conditional surface roughness, not independent ToF noise.
+      const double w = pixel_sigma / .06;
+      V normal = s.n;
+      V b0 = normal.unitOrthogonal(), b1 = normal.cross(b0);
+      G.row(pixels) = w * normal.transpose();
+      J(pixels, 21) = w * X.dot(b0);
+      J(pixels, 22) = w * X.dot(b1);
+      J(pixels, 23) = w;
+      r[pixels] = -w * (normal.dot(X) + s.d);
+    }
     if (iter < 3)
       X += (G.transpose() * G).ldlt().solve(G.transpose() * r);
   }
-  if (!r.allFinite() || r.cwiseAbs().maxCoeff() > 15)
+  if (!r.allFinite() ||
+      r.head(pixels).cwiseAbs().maxCoeff() > (on_plane ? 4. : 15.) ||
+      (on_plane && std::abs(r[pixels]) > 2. * pixel_sigma))
     return false;
   // Huber IRLS on each two-dimensional feature, followed by landmark
   // elimination.
-  for (int k = 0; k < m; k += 2) {
+  for (int k = 0; k < pixels; k += 2) {
     double w = std::sqrt(1. / std::max(1., r.segment<2>(k).norm() / 1.8));
     r.segment<2>(k) *= w;
     G.middleRows(k, 2) *= w;
@@ -93,14 +153,33 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   M H(rows, n);
   D z(rows);
   for (int pass = 0; pass < 2; pass++) {
-    int k = 0, st = 0, mo = 0, rt = 0, current = 0, now_stereo = 0;
+    int k = 0, st = 0, mo = 0, rt = 0, current = 0, now_stereo = 0, planar = 0;
+    std::array<int, 3> used{};
+    bool allow_plane = s.poses.size() && t - stats.tof < .12 &&
+                       stats.tof_valid >= 56 && stats.tof_inliers >= 56 &&
+                       (stats.tof_result == "fused" ||
+                        stats.tof_result == "plane initialized");
     for (auto &tr : tracks) {
       M J;
       D r;
-      bool stereo;
-      if (!factor(s, cam, tr, J, r, stereo))
+      bool stereo = false, on_plane = false;
+      if (!factor(s, cam, tr, J, r, stereo, on_plane,
+                  allow_plane && tr.front().t >= stats.plane_since,
+                  cfg.pixel_sigma) &&
+          !(on_plane &&
+            factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma)))
         continue;
       if (pass) {
+        if (on_plane) {
+          M B0(3, 2), B1(3, 2);
+          B0.col(0) = base.n.unitOrthogonal();
+          B0.col(1) = base.n.cross(V(B0.col(0)));
+          B1.col(0) = s.n.unitOrthogonal();
+          B1.col(1) = s.n.cross(V(B1.col(0)));
+          V raw = base.n + B0 * delta.segment<2>(21);
+          J.middleCols(21, 2) =
+              (J.middleCols(21, 2) * B1.transpose() * B0 / raw.norm()).eval();
+        }
         for (int j = s.firstPose(); j < n; j += 6)
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
@@ -116,6 +195,9 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         rt++;
       if (tr.back().t == t) {
         current++;
+        used[tr.front().camera]++;
+        if (on_plane)
+          planar++;
         if (stereo)
           now_stereo++;
       }
@@ -124,9 +206,8 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       s = base;
       return;
     }
-    // QR compress only the clone columns. Correlation carries corrections to
-    // a,w,v and biases.
-    int d = n - s.firstPose(), l = std::min(k, d);
+    // Retain plane columns as well as pose columns for plane-assisted tracks.
+    int d = n - 21, l = std::min(k, d);
     Eigen::HouseholderQR<M> qr(H.topRightCorner(k, d));
     M B = M::Zero(l, n);
     B.rightCols(d) = qr.matrixQR().topRows(l).triangularView<Eigen::Upper>();
@@ -152,6 +233,11 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       s.P = ((s.P + s.P.transpose()) * .5).eval();
       stats.visual_tracks += current;
       stats.visual_stereo += now_stereo;
+      stats.visual_plane += planar;
+      for (int i = 0; i < 3; ++i)
+        stats.visual_by_camera[i] += used[i];
+      if (planar >= 5)
+        stats.plane_metric = t;
       if (current >= 5)
         stats.visual_result = "fused";
       if (current >= 5)

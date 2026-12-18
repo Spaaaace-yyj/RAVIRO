@@ -106,6 +106,8 @@ void Estimator::range(double time, const cv::Mat &ranges) {
     }
   }
   stats.tof_result = plane ? "fused" : "plane initialized";
+  if (!plane)
+    stats.plane_since = time;
   plane = true;
   stats.tof = time;
   stats.planes++;

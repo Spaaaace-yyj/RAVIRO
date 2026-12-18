@@ -71,20 +71,49 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   advance(time);
   if (!prior.poses.empty() && time <= prior.poses.back().t)
     return;
+  // A stream can be alive while its image is fully occluded. Reject uniform
+  // images before choosing a stereo or independent-right tracking mode.
+  auto usable = frames;
+  for (int i = 0; i < 3; ++i) {
+    if (frames[i].empty())
+      continue;
+    cv::Scalar mean, deviation;
+    cv::meanStdDev(frames[i], mean, deviation);
+    stats.blank[i] = deviation[0] < 2.;
+    if (stats.blank[i])
+      usable[i].release();
+  }
   stats.features.fill(0);
+  stats.visual_by_camera.fill(0);
+  stats.visual_plane = 0;
   stats.visual_tracks = stats.visual_stereo = stats.visual_candidates = 0;
   stats.visual_result = "insufficient geometry";
   prior.clone(time);
   std::vector<Track> done, active;
   for (int i = 0; i < 3; i++) {
     auto &f = front[i];
-    if (!frames[i].empty())
+    if (!usable[i].empty())
       stats.camera_time[i] = time;
     // The right image supplies stereo residuals or independent time tracks,
     // never both.
-    if (i != 1 || frames[0].empty())
-      f.track(time, i, frames[i], i == 0 ? frames[1] : cv::Mat(), cfg.features,
+    // Right-eye observations from stereo cannot also be consumed as separate
+    // tracks. Flush right-only tracks when valid stereo matching resumes.
+    bool stereo = stats.features[1] > 0;
+    if (i == 1 && stereo) {
+      for (auto &tr : f.tracks)
+        done.push_back(std::move(tr));
+      f.tracks.clear();
+      f.last.release();
+    } else if (!usable[i].empty()) {
+      f.track(time, i, usable[i], i == 0 ? usable[1] : cv::Mat(), cfg.features,
               done);
+    } else if (stats.blank[i] && !frames[i].empty()) {
+      // Explicit obscuration: terminate the old track, do not bridge it.
+      for (auto &tr : f.tracks)
+        done.push_back(std::move(tr));
+      f.tracks.clear();
+      f.last.release();
+    }
     for (const auto &tr : f.tracks)
       for (auto it = tr.rbegin(); it != tr.rend() && it->t == time; ++it)
         stats.features[it->camera]++;

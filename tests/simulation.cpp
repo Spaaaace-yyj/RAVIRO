@@ -15,7 +15,8 @@ struct Trial {
   V origin = V::Zero();
   std::string name;
   double sum = 0, peak = 0, vel = 0, end = 0, att = 0;
-  int count = 0;
+  int count = 0, lost = 0, plane_frames = 0, mono_frames = 0, stereo_frames = 0,
+      right_frames = 0, healthy_frames = 0;
   void score(mjData *d) {
     if (!e.ready || d->time < .4)
       return;
@@ -70,6 +71,8 @@ extern "C" int simulate(const char *file, int down, int shock) {
     std::vector<std::string> cases = {"full", "no_jump"};
     if (!shock)
       cases = {"full", "left", "right", "mono", "tof", "imu", "launch"};
+    if (shock == 4 || shock == 5)
+      cases = {"white_left", "white_right", "white_both"};
     if (shock == 1)
       cases.insert(cases.end(),
                    {"cam_gap", "imu_gap", "joint_gap", "gyro_clip", "long"});
@@ -88,7 +91,7 @@ extern "C" int simulate(const char *file, int down, int shock) {
       return Eigen::Map<V>(d->sensordata +
                            m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, name)]);
     };
-    for (int step = 0; step <= 1500; step++) {
+    for (int step = 0; step <= (shock >= 4 ? 3500 : 1500); step++) {
       double time = d->time;
       auto *force = d->xfrc_applied + 6 * rig.BaseBody();
       double u = time - .4;
@@ -96,6 +99,18 @@ extern "C" int simulate(const char *file, int down, int shock) {
       force[1] = u > 0 ? .8 * std::sin(4 * u) : 0;
       force[2] = 9.81 + (u > 0 ? .55 * std::sin(5 * u) : 0);
       force[5] = u > 0 ? .004 * std::sin(4 * u) : 0;
+      if (shock == 4) {
+        // Stationary, zero visual parallax. The ToF plane must supply
+        // metric depth support without translating to create parallax.
+        force[0] = force[1] = force[5] = 0;
+        force[2] = 9.81;
+      }
+      if (shock == 5) {
+        force[0] = u > 0 ? .45 * std::sin(2 * u) : 0;
+        force[1] = u > 0 ? .25 * std::sin(3 * u) : 0;
+        force[2] = 9.81;
+        force[5] = 0;
+      }
       if (shock == 2) {
         force[0] = 0;
         force[1] = u > 0 && u < .5 ? 5. : 0;
@@ -119,7 +134,9 @@ extern "C" int simulate(const char *file, int down, int shock) {
       drone::CameraFrame frames[3];
       if (take)
         for (int i = 0; i < 3; i++)
-          if (!render.Render(m, d, 320, 240, frames[i], rig.CameraId(i)))
+          if (!render.Render(m, d, shock == 4 ? 640 : 320,
+                             shock == 4 ? 480 : 240, frames[i],
+                             rig.CameraId(i)))
             throw std::runtime_error("render");
       for (auto &test : trials) {
         auto &e = test.e;
@@ -154,10 +171,24 @@ extern "C" int simulate(const char *file, int down, int shock) {
                                                                 "mono"}[i]))
               continue;
             imgs[i] = cv::Mat(f.height, f.width, CV_8U, f.gray.data());
+            if (shock >= 4 && time >= 1. && time < 6. &&
+                ((i == 0 &&
+                  (test.name == "white_left" || test.name == "white_both")) ||
+                 (i == 1 &&
+                  (test.name == "white_right" || test.name == "white_both"))))
+              imgs[i] = cv::Mat(f.height, f.width, CV_8U, cv::Scalar(255));
           }
           if (!blind || (test.name != "cam_gap" && test.name != "joint_gap"))
             e.images(time, imgs);
           test.score(d);
+          if (shock >= 4 && time > 1.5 && time < 6.) {
+            test.lost += e.health() == "LOST";
+            test.healthy_frames += e.health() == "TRACKING";
+            test.right_frames += e.stats.features[1] >= 5;
+            test.plane_frames += e.stats.visual_plane >= 5;
+            test.mono_frames += e.stats.visual_by_camera[2] >= 5;
+            test.stereo_frames += e.stats.visual_stereo >= 5;
+          }
         }
       }
       mj_step(m, d);
@@ -179,6 +210,23 @@ extern "C" int simulate(const char *file, int down, int shock) {
              sqrt(test.att / test.count) * 57.29578, s.stereo, s.mono, s.right,
              s.planes, s.clips, s.events, s.confirmed, s.rejected, s.score,
              e.health().c_str());
+      if (shock >= 4) {
+        printf("occlusion lost=%d plane_frames=%d mono_frames=%d "
+               "stereo_frames=%d right_frames=%d healthy_frames=%d\n",
+               test.lost, test.plane_frames, test.mono_frames,
+               test.stereo_frames, test.right_frames, test.healthy_frames);
+        const bool must_track = test.name != "white_both" || !down;
+        if ((test.name == "white_left" && test.right_frames < 50) ||
+            test.healthy_frames || !e.scale || !e.stats.planes ||
+            !e.stats.stereo || e.health() != "TRACKING" ||
+            (must_track &&
+             (test.lost || (shock == 4 && test.plane_frames < 50) ||
+              test.stereo_frames ||
+              (!down && shock == 4 && test.mono_frames < 50) || rms > .12 ||
+              test.peak > .25)))
+          fail = 1;
+        continue;
+      }
       if (test.count < 70 || !e.scale || !s.stereo || !s.mono || !s.planes ||
           (shock && test.name == "full" && (!s.clips || !s.events)) ||
           (shock == 3 && test.name == "full" && (!s.rejected || s.confirmed)) ||

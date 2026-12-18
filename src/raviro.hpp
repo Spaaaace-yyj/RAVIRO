@@ -70,6 +70,11 @@ struct Stats {
   int init_samples = 0, init_resets = 0, tof_valid = 0, tof_inliers = 0;
   int visual_tracks = 0, visual_stereo = 0, visual_candidates = 0;
   std::array<int, 3> features = {0, 0, 0};
+  // Current-time accepted tracks, grouped by the reference camera.
+  std::array<int, 3> visual_by_camera = {0, 0, 0};
+  std::array<bool, 3> blank = {false, false, false};
+  int visual_plane = 0;
+  double plane_metric = -100, plane_since = -100;
   std::string tof_result = "waiting", visual_result = "waiting";
   std::array<double, 3> camera_time = {-100, -100, -100};
   int mask = 0;
