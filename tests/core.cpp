@@ -25,6 +25,7 @@ int main() {
   for (int i = 0; i < 100; i++)
     e.imu(.002 * i, V::Zero(), g);
   check(e.ready && !e.scale, "startup");
+  check(e.stats.init_samples >= 20, "initialization progress");
   e.imu(.2, V(35, 0, 0), g);
   check(e.stats.clips == 1 && e.stats.events == 0, "gyro saturation");
   e.imu(.202, V::Zero(), V(160, 0, 9.81));
@@ -46,9 +47,17 @@ int main() {
           (P.topLeftCorner(21, 21) - e.output.P.topLeftCorner(21, 21)).norm() <
               1e-9,
       "no information from new plane");
+  check(e.stats.tof_valid == 64 && e.stats.tof_inliers == 64 &&
+            e.stats.tof_result == "plane initialized",
+        "plane diagnostics");
   e.range(.302, a * 1.06);
+  check(e.stats.tof_result == "fused", "plane update diagnostics");
   check(e.output.x.p.z() > .04 && std::abs(e.output.x.p.x()) < .001,
         "range correction");
+  e.range(.304, cv::Mat::zeros(8, 8, CV_32FC1));
+  check(e.stats.tof_valid == 0 && e.stats.tof_inliers == 0 &&
+            e.stats.tof_result == "too few valid ranges",
+        "invalid range diagnostics");
   for (int i = 0; i < 10; i++) {
     e.output.clone(i);
     e.output.pop();

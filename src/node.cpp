@@ -1,4 +1,6 @@
 #include "raviro.hpp"
+#include <chrono>
+#include <iomanip>
 #include <map>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -35,7 +37,208 @@ class Node : public rclcpp::Node {
   std::array<Info::ConstSharedPtr, 4> info;
   std::map<int64_t, Batch> queue;
   int64_t last = -1, latest = -1, clock_stamp = -1, published = -1, hold;
-  int late = 0, resets = 0;
+  int late = 0, resets = 0, overflow = 0;
+  struct Input {
+    uint64_t received = 0, previous = 0, rejected = 0;
+    Tick::time_point seen{};
+    std::string reason;
+  };
+  // Indices 0..3 match the camera/ToF array, 4 is IMU.
+  std::array<Input, 5> input;
+  const std::array<const char *, 5> labels = {"left", "right", "mono", "tof",
+                                              "imu"};
+  double log_period = 1.0;
+  Tick::time_point last_log = Tick::now();
+  uint64_t odom_count = 0, previous_odom = 0, batches = 0;
+  double total_ms = 0, max_ms = 0, visual_ms = 0, tof_ms = 0;
+  std::string previous_health;
+  int previous_mask = -1, previous_events = 0, previous_confirmed = 0,
+      previous_rejected = 0, previous_uncertain = 0;
+  bool logged_ready = false, logged_scale = false, logged_stereo = false;
+  V last_gyro = V::Zero(), last_accel = V::Zero();
+  static double elapsed(Tick::time_point start) {
+    return std::chrono::duration<double>(Tick::now() - start).count();
+  }
+  void receive(int i) {
+    input[i].received++;
+    input[i].seen = Tick::now();
+  }
+  void reject(int i, const std::string &reason) {
+    auto &d = input[i];
+    d.rejected++;
+    if (d.reason != reason) {
+      d.reason = reason;
+      RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 1000,
+                           "[INPUT] %s rejected: %s", labels[i],
+                           reason.c_str());
+    }
+  }
+  void accepted(int i) {
+    auto &d = input[i];
+    if (!d.reason.empty()) {
+      RCLCPP_DEBUG_THROTTLE(get_logger(), steady_clock_, 1000,
+                            "[INPUT] %s accepted again", labels[i]);
+      d.reason.clear();
+    }
+  }
+  std::string input_age(int i) const {
+    if (!input[i].received)
+      return "never";
+    std::ostringstream ss;
+    ss << std::fixed << std::setprecision(2) << elapsed(input[i].seen) << "s";
+    return ss.str();
+  }
+  std::string waiting() const {
+    if (!mounts.count("imu_link"))
+      return "WAIT_IMU_TF";
+    if (!input[4].received)
+      return "WAIT_IMU";
+    if (!filter.ready)
+      return "WAIT_STATIONARY_IMU";
+    if (!filter.scale)
+      return "WAIT_STEREO_SCALE";
+    return "";
+  }
+  void transitions() {
+    auto &s = filter.stats;
+    const auto current = filter.health();
+    if (current != previous_health) {
+      if (current == "LOST" || current == "DEGRADED")
+        RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 250,
+                             "[STATE] %s -> %s (see sensor/update summary)",
+                             previous_health.c_str(), current.c_str());
+      else
+        RCLCPP_INFO_THROTTLE(
+            get_logger(), steady_clock_, 250, "[STATE] %s -> %s",
+            previous_health.empty() ? "STARTING" : previous_health.c_str(),
+            current.c_str());
+      previous_health = current;
+    }
+    if (filter.ready && !logged_ready) {
+      logged_ready = true;
+      RCLCPP_INFO(get_logger(),
+                  "[INIT] Stationary IMU initialized (%d samples); waiting for "
+                  "stereo scale",
+                  s.init_samples);
+    }
+    if (filter.scale && !logged_scale) {
+      logged_scale = true;
+      RCLCPP_INFO(get_logger(), "[INIT] Metric stereo scale established, "
+                                "odometry enabled when tracking");
+    }
+    if (filter.ready && s.mask != previous_mask) {
+      // Saturation can chatter at sample rate. Always expose the first failure
+      // and subsequent changes through the periodic summary.
+      if (previous_mask < 0 || previous_mask == 63 || s.mask == 63) {
+        if (s.mask != 63)
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), steady_clock_, 500,
+              "[IMU] Invalid/clipped axes: valid_mask=0x%02x (0x3f=all valid)",
+              s.mask);
+        else
+          RCLCPP_DEBUG_THROTTLE(get_logger(), steady_clock_, 500,
+                                "[IMU] All axes valid");
+      }
+      previous_mask = s.mask;
+    }
+    if (s.events != previous_events)
+      RCLCPP_WARN(get_logger(),
+                  "[IMPACT] Candidate #%d t=%.3f |a|=%.2f m/s^2 mask=0x%02x",
+                  s.events, s.event, last_accel.norm(), s.mask);
+    if (s.confirmed != previous_confirmed || s.rejected != previous_rejected ||
+        s.uncertain != previous_uncertain)
+      RCLCPP_INFO(
+          get_logger(),
+          "[IMPACT] Decision score=%.2f confirmed=%d rejected=%d uncertain=%d",
+          s.score, s.confirmed, s.rejected, s.uncertain);
+    previous_events = s.events;
+    previous_confirmed = s.confirmed;
+    previous_rejected = s.rejected;
+    previous_uncertain = s.uncertain;
+  }
+  rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
+  void log_summary() {
+    const double dt = elapsed(last_log);
+    if (dt < log_period)
+      return;
+    last_log = Tick::now();
+    const auto &s = filter.stats;
+    const auto wait = waiting();
+    if (!wait.empty()) {
+      std::ostringstream missing;
+      for (int i = 0; i < 4; ++i) {
+        if (!mounts.count(names[i]))
+          missing << labels[i] << "_TF ";
+        if (!info[i])
+          missing << labels[i] << "_info ";
+      }
+      RCLCPP_INFO(get_logger(),
+                  "[INIT] %s stationary_samples=%d stationary_restarts=%d "
+                  "|gyro|=%.3f |acc|=%.3f missing=[%s] queue=%zu",
+                  wait.c_str(), s.init_samples, s.init_resets, last_gyro.norm(),
+                  last_accel.norm(), missing.str().c_str(), queue.size());
+    }
+    std::ostringstream silent;
+    for (int i = 0; i < 5; ++i)
+      if (input[i].received && elapsed(input[i].seen) > 1.)
+        silent << labels[i] << " ";
+    if (!silent.str().empty())
+      RCLCPP_WARN(
+          get_logger(),
+          "[RX] No messages for >1s wall time: %s (simulator may be paused)",
+          silent.str().c_str());
+    std::ostringstream streams;
+    streams << std::fixed << std::setprecision(1);
+    for (int i = 0; i < 5; ++i) {
+      auto &d = input[i];
+      streams << labels[i] << "=" << (d.received - d.previous) / dt
+              << "Hz(age=" << input_age(i) << ",bad=" << d.rejected;
+      if (!d.reason.empty())
+        streams << "," << d.reason;
+      streams << ") ";
+      d.previous = d.received;
+    }
+    RCLCPP_INFO(get_logger(), "[RX] %s", streams.str().c_str());
+    RCLCPP_INFO(
+        get_logger(),
+        "[TRACK] %s scale=%d features(L/R/M)=%d/%d/%d visual=%d stereo=%d "
+        "candidates=%d (%s) ToF=%d/64 inliers=%d (%s) imu_mask=0x%02x clips=%d",
+        filter.health().c_str(), int(filter.scale), s.features[0],
+        s.features[1], s.features[2], s.visual_tracks, s.visual_stereo,
+        s.visual_candidates, s.visual_result.c_str(), s.tof_valid,
+        s.tof_inliers, s.tof_result.c_str(), s.mask, s.clips);
+    if (filter.ready && filter.scale && (filter.health() != "TRACKING")) {
+      RCLCPP_WARN(get_logger(),
+                  "[HEALTH] fusion ages(s) visual=%.3f metric=%.3f imu=%.3f "
+                  "tof=%.3f pos_variance_sum=%.4f pending_impact=%d",
+                  filter.t - s.visual, filter.t - s.metric, filter.t - s.imu,
+                  filter.t - s.tof, filter.output.P.block<3, 3>(3, 3).trace(),
+                  int(filter.output.jump.size() != 0));
+    }
+    RCLCPP_INFO(
+        get_logger(),
+        "[PERF] odom=%.1fHz queue=%zu late=%d overflow=%d batch_avg=%.3fms "
+        "max=%.3fms last_visual=%.2fms last_tof=%.2fms",
+        (odom_count - previous_odom) / dt, queue.size(), late, overflow,
+        batches ? total_ms / batches : 0., max_ms, visual_ms, tof_ms);
+    previous_odom = odom_count;
+    batches = 0;
+    total_ms = max_ms = 0;
+    if (filter.ready) {
+      const auto &x = filter.output.x;
+      const auto sigma = filter.output.P.diagonal()
+                             .segment<3>(3)
+                             .cwiseMax(0.)
+                             .cwiseSqrt()
+                             .eval();
+      RCLCPP_DEBUG(get_logger(),
+                   "[EST] t=%.3f p=(%.3f %.3f %.3f)m v=(%.3f %.3f %.3f)m/s "
+                   "sigma_p=(%.3f %.3f %.3f)m clones=%zu",
+                   filter.t, x.p.x(), x.p.y(), x.p.z(), x.v.x(), x.v.y(),
+                   x.v.z(), sigma.x(), sigma.y(), sigma.z(),
+                   filter.output.poses.size());
+    }
+  }
   const std::array<std::string, 4> names = {
       "stereo_left_optical_frame", "stereo_right_optical_frame",
       "mono_optical_frame", "tof_optical_frame"};
@@ -44,6 +247,12 @@ class Node : public rclcpp::Node {
     queue.clear();
     last = latest = published = -1;
     resets++;
+    logged_ready = logged_scale = logged_stereo = false;
+    visual_ms = tof_ms = 0;
+    previous_health.clear();
+    previous_mask = -1;
+    previous_events = previous_confirmed = previous_rejected =
+        previous_uncertain = 0;
     RCLCPP_WARN(get_logger(), "Time discontinuity, resetting local frame (%d)",
                 resets);
   }
@@ -65,12 +274,21 @@ class Node : public rclcpp::Node {
       queue[t].image.at(i) = m;
     if (queue.size() > 512) {
       queue.erase(queue.begin());
+      overflow++;
       late++;
     }
   }
   cv::Mat decode(const Image &m, int i) {
-    if (!info[i] || !mounts.count(names[i]) || m.header.frame_id != names[i])
-      return {};
+    auto invalid = [&](const std::string &why) {
+      reject(i, why);
+      return cv::Mat{};
+    };
+    if (m.header.frame_id != names[i])
+      return invalid("unexpected frame " + m.header.frame_id);
+    if (!info[i])
+      return invalid("missing CameraInfo");
+    if (!mounts.count(names[i]))
+      return invalid("missing static TF");
     auto &ci = *info[i];
     auto &k = ci.k;
     if (ci.width != m.width || ci.height != m.height || !m.width || !m.height ||
@@ -79,9 +297,11 @@ class Node : public rclcpp::Node {
         m.data.size() != size_t(m.step) * m.height || !(k[0] > 0 && k[4] > 0) ||
         !std::isfinite(k[0] + k[4] + k[2] + k[5]) ||
         std::any_of(ci.d.begin(), ci.d.end(), [](double d) { return d != 0; }))
-      return {};
+      return invalid("invalid image/CameraInfo dimensions, encoding, "
+                     "intrinsics or distortion");
     if (i == 3 && (m.width != 8 || m.height != 8))
-      return {};
+      return invalid("ToF must be 8x8");
+    accepted(i);
     auto &c = filter.cam[i];
     const auto &b = mounts.at("imu_link");
     const auto &p = mounts.at(names[i]);
@@ -99,7 +319,9 @@ class Node : public rclcpp::Node {
     if (batch.imu) {
       auto &g = batch.imu->angular_velocity;
       auto &a = batch.imu->linear_acceleration;
-      filter.imu(time, V(g.x, g.y, g.z), V(a.x, a.y, a.z));
+      last_gyro = V(g.x, g.y, g.z);
+      last_accel = V(a.x, a.y, a.z);
+      filter.imu(time, last_gyro, last_accel);
     }
     std::array<cv::Mat, 3> frames;
     bool any = false;
@@ -108,9 +330,11 @@ class Node : public rclcpp::Node {
         auto mat = decode(*batch.image[i], i);
         if (mat.empty())
           continue;
-        if (i == 3)
+        if (i == 3) {
+          auto began = Tick::now();
           filter.range(time, mat);
-        else {
+          tof_ms = elapsed(began) * 1000;
+        } else {
           frames[i] = mat;
           any = true;
         }
@@ -127,13 +351,23 @@ class Node : public rclcpp::Node {
                   std::abs(l.cy - r.cy) + std::abs(l.cx - r.cx) >
               .01) {
         RCLCPP_ERROR_THROTTLE(
-            get_logger(), *get_clock(), 3000,
+            get_logger(), steady_clock_, 3000,
             "Stereo TF/projection mismatch, ignoring right image");
         frames[1].release();
+      } else if (!logged_stereo) {
+        RCLCPP_INFO(
+            get_logger(),
+            "[CALIB] Rectified stereo verified, baseline=%.4fm focal=%.2fpx",
+            base.x(), l.fx);
+        logged_stereo = true;
       }
     }
-    if (any)
+    if (any) {
+      auto began = Tick::now();
       filter.images(time, frames);
+      visual_ms = elapsed(began) * 1000;
+    }
+    transitions();
     if (published < 0 || stamp - published >= 10000000 || any) {
       report(stamp);
       published = stamp;
@@ -154,7 +388,12 @@ class Node : public rclcpp::Node {
         reset();
       last = entry.key();
       try {
+        auto began = Tick::now();
         process(last, entry.mapped());
+        double ms = elapsed(began) * 1000;
+        ++batches;
+        total_ms += ms;
+        max_ms = std::max(ms, max_ms);
       } catch (const std::exception &ex) {
         RCLCPP_ERROR(get_logger(), "%s", ex.what());
         reset();
@@ -222,14 +461,20 @@ class Node : public rclcpp::Node {
     J.block<3, 3>(6, 12) = -b.rot * skew(lever);
     J.block<3, 3>(9, 12) = b.rot;
     M cov = J * f.output.P.topLeftCorner(21, 21) * J.transpose();
-    if (!cov.allFinite() || !p.allFinite() || !v.allFinite() || !w.allFinite())
+    if (!cov.allFinite() || !p.allFinite() || !v.allFinite() ||
+        !w.allFinite()) {
+      RCLCPP_ERROR_THROTTLE(
+          get_logger(), steady_clock_, 1000,
+          "[EST] Non-finite state/covariance, suppressing odometry");
       return;
+    }
     for (int i = 0; i < 6; i++)
       for (int j = 0; j < 6; j++) {
         msg.pose.covariance[6 * i + j] = cov(i, j);
         msg.twist.covariance[6 * i + j] = cov(i + 6, j + 6);
       }
     odom->publish(msg);
+    odom_count++;
     if (tf) {
       TF t;
       t.transforms.resize(1);
@@ -255,6 +500,7 @@ public:
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
     filter = Estimator(cfg);
+    log_period = std::clamp(declare_parameter("log_period_sec", 1.0), .2, 60.);
     hold = 1000000LL *
            std::clamp<int64_t>(declare_parameter("reorder_ms", 40), 1, 300);
     odom = create_publisher<Odom>("/raviro/odometry", 10);
@@ -262,20 +508,25 @@ public:
     if (declare_parameter("publish_tf", true))
       tf = create_publisher<TF>("/tf", 50);
     auto sensor = rclcpp::SensorDataQoS().keep_last(12);
-    listen<TF>("/tf_static", rclcpp::QoS(50).reliable().transient_local(),
-               [this](TF::ConstSharedPtr m) {
-                 for (auto &tr : m->transforms)
-                   if (tr.header.frame_id == "base_link") {
-                     auto &p = tr.transform.translation;
-                     auto &q = tr.transform.rotation;
-                     Eigen::Quaterniond rot(q.w, q.x, q.y, q.z);
-                     if (std::abs(rot.norm() - 1) < .001 &&
-                         V(p.x, p.y, p.z).allFinite())
-                       mounts[tr.child_frame_id] = {
-                           rot.normalized().toRotationMatrix(),
-                           V(p.x, p.y, p.z)};
-                   }
-               });
+    listen<TF>(
+        "/tf_static", rclcpp::QoS(50).reliable().transient_local(),
+        [this](TF::ConstSharedPtr m) {
+          for (auto &tr : m->transforms)
+            if (tr.header.frame_id == "base_link") {
+              auto &p = tr.transform.translation;
+              auto &q = tr.transform.rotation;
+              Eigen::Quaterniond rot(q.w, q.x, q.y, q.z);
+              if (std::abs(rot.norm() - 1) < .001 &&
+                  V(p.x, p.y, p.z).allFinite()) {
+                if (!mounts.count(tr.child_frame_id))
+                  RCLCPP_INFO(get_logger(),
+                              "[CALIB] TF base_link -> %s xyz=(%.3f %.3f %.3f)",
+                              tr.child_frame_id.c_str(), p.x, p.y, p.z);
+                mounts[tr.child_frame_id] = {
+                    rot.normalized().toRotationMatrix(), V(p.x, p.y, p.z)};
+              }
+            }
+        });
     listen<Clock>("/clock", sensor, [this](Clock::ConstSharedPtr m) {
       int64_t ts = rclcpp::Time(m->clock).nanoseconds();
       if (ts + 100000000 < clock_stamp)
@@ -284,24 +535,50 @@ public:
     });
     listen<Imu>("/imu/data", rclcpp::SensorDataQoS().keep_last(512),
                 [this](Imu::ConstSharedPtr m) {
-                  if (m->header.frame_id == "imu_link")
+                  receive(4);
+                  if (m->header.frame_id == "imu_link") {
+                    accepted(4);
                     enqueue<Imu>(m, 0);
+                  } else
+                    reject(4, "unexpected frame " + m->header.frame_id);
                 });
     std::array<std::string, 4> topics = {"/sensors/stereo/left",
                                          "/sensors/stereo/right",
                                          "/sensors/mono", "/sensors/tof"};
     for (int i = 0; i < 4; i++) {
-      listen<Info>(topics[i] + "/camera_info", sensor,
-                   [this, i](Info::ConstSharedPtr m) {
-                     if (m->header.frame_id == names[i])
-                       info[i] = m;
-                   });
-      listen<Image>(
-          topics[i] + (i == 3 ? "/range" : "/image_raw"), sensor,
-          [this, i](Image::ConstSharedPtr m) { enqueue<Image>(m, i); });
+      listen<Info>(
+          topics[i] + "/camera_info", sensor,
+          [this, i](Info::ConstSharedPtr m) {
+            if (m->header.frame_id == names[i]) {
+              if (!info[i])
+                RCLCPP_INFO(get_logger(),
+                            "[CALIB] %s CameraInfo %ux%u fx=%.1f fy=%.1f",
+                            labels[i], m->width, m->height, m->k[0], m->k[4]);
+              info[i] = m;
+            } else {
+              RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 3000,
+                                   "[CALIB] %s CameraInfo frame mismatch: %s",
+                                   labels[i], m->header.frame_id.c_str());
+            }
+          });
+      listen<Image>(topics[i] + (i == 3 ? "/range" : "/image_raw"), sensor,
+                    [this, i](Image::ConstSharedPtr m) {
+                      receive(i);
+                      enqueue<Image>(m, i);
+                    });
     }
-    timer =
-        create_wall_timer(std::chrono::milliseconds(3), [this]() { drain(); });
+    timer = create_wall_timer(std::chrono::milliseconds(3), [this]() {
+      drain();
+      log_summary();
+    });
+    RCLCPP_INFO(get_logger(),
+                "[START] RAVIRO window=%d features=%d reorder=%.0fms "
+                "accel_limit=%.2f gyro_limit=%.2f jump=%s log_period=%.1fs",
+                cfg.window, cfg.features, hold / 1e6, cfg.accel_limit,
+                cfg.gyro_limit, cfg.jump ? "on" : "off", log_period);
+    RCLCPP_INFO(get_logger(),
+                "[START] Waiting for static TF, CameraInfo and stationary IMU. "
+                "Output: /raviro/odometry, /raviro/status");
   }
 };
 } // namespace raviro

@@ -71,6 +71,9 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   advance(time);
   if (!prior.poses.empty() && time <= prior.poses.back().t)
     return;
+  stats.features.fill(0);
+  stats.visual_tracks = stats.visual_stereo = stats.visual_candidates = 0;
+  stats.visual_result = "insufficient geometry";
   prior.clone(time);
   std::vector<Track> done, active;
   for (int i = 0; i < 3; i++) {
@@ -82,6 +85,9 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
     if (i != 1 || frames[0].empty())
       f.track(time, i, frames[i], i == 0 ? frames[1] : cv::Mat(), cfg.features,
               done);
+    for (const auto &tr : f.tracks)
+      for (auto it = tr.rbegin(); it != tr.rend() && it->t == time; ++it)
+        stats.features[it->camera]++;
     for (auto it = f.tracks.begin(); it != f.tracks.end();) {
       if (time - it->front().t >= .32 ||
           (int(prior.poses.size()) > cfg.window &&

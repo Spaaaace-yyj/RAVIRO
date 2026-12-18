@@ -160,7 +160,9 @@ void Estimator::imu(double time, const V &g, const V &a) {
     if (!a.allFinite() || !g.allFinite() || g.norm() > .08 ||
         std::abs(a.norm() - 9.81) > .22 || time - last_init > .05 ||
         (init && (a - ga / init).norm() > .25)) {
-      init = 0;
+      if (init)
+        stats.init_resets++;
+      init = stats.init_samples = 0;
       ga.setZero();
       gw.setZero();
       start = time;
@@ -172,6 +174,7 @@ void Estimator::imu(double time, const V &g, const V &a) {
     ga += a;
     gw += g;
     init++;
+    stats.init_samples = init;
     if (init < 20 || time - start < .15)
       return;
     prior.x.rot =

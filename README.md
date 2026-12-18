@@ -67,3 +67,31 @@ ros2 launch drone_sim sim.launch.py joy:=false \
 ## 工程边界
 
 目前只支持已校正无畸变针孔图、固定外参和同一采集时钟。启动需要静止，空中启动、彻底丢失后的全局重定位、滤波前削顶建模、时延标定、飞控估计反馈和实机安全性均未验证。请勿直接把此版本接入实机控制。
+
+## 运行日志与排障
+
+默认 INFO 日志每 1 秒（墙钟）输出一组摘要，仿真暂停或者没有收到数据时仍会输出。初始化、标定、碰撞候选与判定另外记录事件日志。
+
+```bash
+ros2 launch raviro raviro.launch.py
+# 查看更多位姿、世界系速度、位置标准差及窗口大小
+ros2 launch raviro raviro.launch.py log_level:=debug
+# 保存控制台日志，便于复盘
+ros2 launch raviro raviro.launch.py log_level:=debug 2>&1 | tee raviro.log
+```
+
+日志周期由 `config/sim.yaml` 下的 `log_period_sec` 控制，启动时读取，取值限制为 0.2–60 秒。日志频率为接收/发布次数除以实际墙钟时间，仿真运行速度较慢时可能低于标称传感器频率。
+
+| 日志 | 含义 |
+|---|---|
+| START / CALIB | 启动参数、收到的静态外参及相机内参、双目基线校验 |
+| INIT | WAIT_IMU_TF（缺少 IMU 外参）、WAIT_IMU（未收到 IMU）、WAIT_STATIONARY_IMU（等待静止初始化）、WAIT_STEREO_SCALE（等待有效双目尺度） |
+| RX | 五路数据的接收频率、最近接收距当前墙钟的时间、累计拒收数；never 表示尚未收到。收到数据不代表参与融合 |
+| INPUT | 图像编码、尺寸、内参、frame_id 或外参不匹配等拒收原因 |
+| TRACK | 当前健康状态、最近图像帧特征数及有效视觉/双目轨迹、最近 ToF 有效区/平面内点数和拟合结果、IMU 有效轴与累计削顶 |
+| STATE / HEALTH | 健康状态变化及降级时的有效观测年龄、位置方差和碰撞候选状态 |
+| IMPACT | 碰撞候选、证据评分、确认/拒绝/不确定累计数 |
+| PERF | 实际里程计频率、排序队列、累计晚到/溢出丢包、处理批次平均/最大耗时、最近视觉和 ToF 更新耗时 |
+| EST (DEBUG) | IMU 状态原点在 odom 中的位置、世界系速度、位置标准差、历史位姿数量 |
+
+TRACK 中的特征和 ToF 内点数保留最近处理帧的结果，断流时请结合 RX 的年龄判断数据是否仍新鲜。IMU mask 的低 6 位依次是陀螺仪 XYZ、加速度计 XYZ，`0x3f` 表示全部有效。健康状态基于估计器的采集时间，仿真停止时它可能保持最后状态，但 RX 会报告超过 1 秒的断流。PERF 中的耗时不包含排序缓冲等待和 ROS 传输时间。原有 `/raviro/status` 与 `/raviro/odometry` 接口保持不变。

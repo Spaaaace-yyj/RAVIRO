@@ -81,6 +81,7 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
 } // namespace
 void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
                      bool final) {
+  stats.visual_candidates += tracks.size();
   if (tracks.empty())
     return;
   Estimate base = s;
@@ -134,12 +135,14 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
     Eigen::LDLT<M> solve(S);
     if (!solve.isPositive()) {
+      stats.visual_result = "non-positive innovation covariance";
       s = base;
       return;
     }
     delta = C * solve.solve(y.head(l));
     if (!delta.allFinite() || delta.head<3>().norm() > .55 ||
         delta.segment<3>(3).norm() > 1.5) {
+      stats.visual_result = "correction rejected";
       s = base;
       return;
     }
@@ -147,6 +150,10 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     if (pass) {
       s.P.noalias() -= C * solve.solve(C.transpose());
       s.P = ((s.P + s.P.transpose()) * .5).eval();
+      stats.visual_tracks += current;
+      stats.visual_stereo += now_stereo;
+      if (current >= 5)
+        stats.visual_result = "fused";
       if (current >= 5)
         stats.visual = t;
       if (now_stereo >= 5) {

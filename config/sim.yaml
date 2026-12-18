@@ -11,3 +11,4 @@ raviro:
     accel_limit: 156.96
     gyro_limit: 34.9
     jump: true
+    log_period_sec: 1.0

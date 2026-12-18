@@ -66,6 +66,11 @@ struct Stats {
   int clips = 0, events = 0, planes = 0, stereo = 0, mono = 0, right = 0,
       confirmed = 0, rejected = 0, uncertain = 0, used_axes = 0;
   double score = 0;
+  // Latest frame diagnostics; do not affect fusion or covariance.
+  int init_samples = 0, init_resets = 0, tof_valid = 0, tof_inliers = 0;
+  int visual_tracks = 0, visual_stereo = 0, visual_candidates = 0;
+  std::array<int, 3> features = {0, 0, 0};
+  std::string tof_result = "waiting", visual_result = "waiting";
   std::array<double, 3> camera_time = {-100, -100, -100};
   int mask = 0;
   double visual = -100, metric = -100, tof = -100, imu = -100, event = -100;

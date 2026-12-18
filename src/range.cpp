@@ -4,10 +4,13 @@ namespace raviro {
 // Compress the valid ray endpoints to one local plane. Never add raw rays
 // again.
 void Estimator::range(double time, const cv::Mat &ranges) {
+  stats.tof_valid = stats.tof_inliers = 0;
+  stats.tof_result = "waiting for IMU initialization";
   if (!ready || ranges.type() != CV_32FC1 || ranges.total() != 64)
     return;
   advance(time);
   auto &c = cam[3];
+  stats.tof_result = "invalid calibration";
   if (!(c.fx > 0 && c.fy > 0))
     return;
   std::vector<V> points;
@@ -17,6 +20,8 @@ void Estimator::range(double time, const cv::Mat &ranges) {
       if (r >= .05 && r <= 4.)
         points.push_back(c.p + c.rot * c.ray(x, y).normalized() * r);
     }
+  stats.tof_valid = points.size();
+  stats.tof_result = "too few valid ranges";
   if (points.size() < 16)
     return;
   std::mt19937 gen(42);
@@ -34,6 +39,8 @@ void Estimator::range(double time, const cv::Mat &ranges) {
     if (in.size() > best.size())
       best.swap(in);
   }
+  stats.tof_inliers = best.size();
+  stats.tof_result = "insufficient plane inliers";
   if (best.size() < 16 || best.size() * 2 < points.size())
     return;
   V center = V::Zero();
@@ -44,6 +51,7 @@ void Estimator::range(double time, const cv::Mat &ranges) {
   for (auto &p : best)
     cov += (p - center) * (p - center).transpose() / best.size();
   Eigen::SelfAdjointEigenSolver<R> eig(cov);
+  stats.tof_result = "degenerate plane";
   if (eig.eigenvalues()[1] < 1e-5)
     return;
   V nb = eig.eigenvectors().col(0);
@@ -56,6 +64,7 @@ void Estimator::range(double time, const cv::Mat &ranges) {
   V measured = output.x.rot * nb;
   if (plane && (measured.dot(output.n) < .95 ||
                 std::abs(h - output.n.dot(output.x.p) - output.d) > .18)) {
+    stats.tof_result = "plane mismatch";
     if (++bad_planes < 3)
       return;
     plane = false;
@@ -96,6 +105,7 @@ void Estimator::range(double time, const cv::Mat &ranges) {
       s->update(W * J, W * z, 1);
     }
   }
+  stats.tof_result = plane ? "fused" : "plane initialized";
   plane = true;
   stats.tof = time;
   stats.planes++;

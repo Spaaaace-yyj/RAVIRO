@@ -36,6 +36,17 @@ jobs:
         run: |
           source /opt/ros/humble/setup.bash
           colcon build --packages-select raviro --event-handlers console_direct+ --cmake-args -DCMAKE_BUILD_TYPE=Release -DDRONE_SIM_DIR=$PWD/src/simulator/src/drone_sim
+      - name: Startup diagnostics without any sensor messages
+        run: |
+          source install/setup.bash
+          export ROS_DOMAIN_ID=91
+          export RCUTILS_LOGGING_BUFFERED_STREAM=0
+          timeout --signal=INT 4s ros2 run raviro raviro_node --ros-args -p use_sim_time:=true -p log_period_sec:=0.5 > /tmp/raviro_idle.log 2>&1 || test "$?" = 124
+          cat /tmp/raviro_idle.log
+          grep -F '[START]' /tmp/raviro_idle.log
+          grep -F 'WAIT_IMU_TF' /tmp/raviro_idle.log
+          grep -F 'imu=0.0Hz(age=never' /tmp/raviro_idle.log
+          grep -F '[PERF] odom=0.0Hz' /tmp/raviro_idle.log
       - name: Core and deterministic fault injection
         run: ctest --test-dir build/raviro -V --output-on-failure
       - name: Build simulator ROS bridge
@@ -52,9 +63,10 @@ jobs:
       - name: Live ROS 2 transport and flight
         run: |
           source install/setup.bash
+          export ROS_DOMAIN_ID=92
           sim=src/simulator/src/drone_sim
           for layout in front down; do
-            setsid ros2 launch raviro raviro.launch.py &
+            setsid ros2 launch raviro raviro.launch.py log_level:=debug > "/tmp/raviro_${layout}.log" 2>&1 &
             node=$!
             python3 src/raviro/tests/check_ros.py &
             observer=$!
@@ -65,4 +77,9 @@ jobs:
             kill -TERM -- "-$node"
             wait "$node" || true
             trap - EXIT
+            grep -E '\[(START|INIT|CALIB|TRACK|PERF|EST)\]' "/tmp/raviro_${layout}.log"
+            grep -F '[INIT] Stationary IMU initialized' "/tmp/raviro_${layout}.log"
+            grep -F '[INIT] Metric stereo scale established' "/tmp/raviro_${layout}.log"
+            grep -F '[TRACK] TRACKING' "/tmp/raviro_${layout}.log"
+            grep -F '[EST]' "/tmp/raviro_${layout}.log"
           done
