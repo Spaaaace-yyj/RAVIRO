@@ -1,0 +1,69 @@
+# RAVIRO
+
+Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C++17 局部里程计，包含 ROS 2 Humble 节点和 MuJoCo 可复现测试。
+
+当前是仿真原型。默认前视双目、下视单目和下视 8×8 ToF，也支持下视双目、前视单目。前视和下视不需要公共视场。传感器安装方向由仿真发布的静态标定决定。估计器不读取真值里程计、PX4 位置、完整深度图或碰撞事件。
+
+- [状态估计实现与近似](ALGORITHM.md)
+- [测试条件、实测误差和限制](TESTS.md)
+- [仿真接口与传感器布局](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/blob/b1201b22187ac33f42a978eaba3714e63b17e3ca/src/drone_sim/docs/SENSOR_RIG.md)
+
+## 编译与运行
+
+Ubuntu 22.04，ROS 2 Humble。在已有的无人机仿真工作区根目录执行。仿真仓库应包含双目、单目和 ToF 改造，首次构建仿真请先按其 README 安装 MuJoCo 等依赖。
+
+```bash
+source /opt/ros/humble/setup.bash
+git clone https://github.com/Spaaaace-yyj/RAVIRO.git src/raviro
+sudo apt install libeigen3-dev libopencv-dev ros-humble-tf2-msgs ros-humble-rosgraph-msgs ros-humble-nav-msgs ros-humble-sensor-msgs
+colcon build --packages-up-to raviro drone_sim --cmake-args -DCMAKE_BUILD_TYPE=Release
+source install/setup.bash
+ros2 launch drone_sim sim.launch.py joy:=false
+```
+
+另一终端进入同一工作区，保持无人机静止，等初始化完成后再起飞。启动时需有效的 IMU 和满足几何条件的同步双目。估计器单独运行时只需构建 raviro。
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 launch raviro raviro.launch.py
+```
+
+查看输出。默认仿真控制器仍用真值控制，运行 RAVIRO 不会切换飞行反馈或发送解锁命令。
+
+```bash
+ros2 topic echo /raviro/status --once
+ros2 topic hz /raviro/odometry
+ros2 run tf2_ros tf2_echo odom base_link
+```
+
+切换为下视双目时，重启两个进程，仿真启动命令改成以下形式。RAVIRO 保持同一套配置。
+
+```bash
+ros2 launch drone_sim sim.launch.py joy:=false \
+  sensors:=$(ros2 pkg prefix --share drone_sim)/config/sensors_down_stereo.yaml
+```
+
+## ROS 2 接口
+
+| 输入 | 消息和约定 |
+|---|---|
+| /sensors/stereo/left、/sensors/stereo/right、/sensors/mono | 每个前缀下读取 image_raw（mono8）和 camera_info，双目左右采集时间戳严格相同 |
+| /sensors/tof/range、/sensors/tof/camera_info | 8×8 32FC1，单位米，沿单位射线的斜距，NaN 无效 |
+| /imu/data | sensor_msgs/Imu，imu_link 原生轴，角速度 rad/s，加速度计比力 m/s²，不读取消息姿态 |
+| /tf_static | base_link 直接连接 imu_link、stereo_left_optical_frame、stereo_right_optical_frame、mono_optical_frame、tof_optical_frame |
+| /clock | 仿真时间回退检测 |
+
+| 输出 | 含义 |
+|---|---|
+| /raviro/odometry | nav_msgs/Odometry，位姿在 odom，线速度与角速度在 base_link，包含一阶传播的协方差 |
+| /tf | odom → base_link，可在配置关闭，避免重复 TF 发布 |
+| /raviro/status | std_msgs/String，健康状态、运动模式、累计计数、观测年龄和 reset_id |
+
+`INITIALIZING` 和 `LOST` 时停止发布里程计。`DEGRADED` 时保留带时间戳的估计。状态数据中的 stereo、mono、right 统计已结束并融合的轨迹，planes 统计有效平面帧，clips 包含饱和和非有限轴。jumps 是候选计数，confirmed、rejected、uncertain 是判别结果。年龄以秒计，首次观测前使用大于等于 100 的哨兵值。scale 表示本次初始化中曾建立双目尺度，当前可用性还需结合健康状态判断。
+
+`config/sim.yaml` 中默认重排 40 ms，按采集时刻输出，没有外推到系统当前时刻。缓存上限 512 个不同时间，过晚数据计入 late。若所有传感器均停止，消息也会停止，下游必须单独检查时间戳超时。仿真回退或已处理数据间隔大于 1 s 时清空状态并增加 reset_id。配置文件可通过 `ros2 launch raviro raviro.launch.py config:=/absolute/path.yaml` 覆盖。
+
+## 工程边界
+
+目前只支持已校正无畸变针孔图、固定外参和同一采集时钟。启动需要静止，空中启动、彻底丢失后的全局重定位、滤波前削顶建模、时延标定、飞控估计反馈和实机安全性均未验证。请勿直接把此版本接入实机控制。
