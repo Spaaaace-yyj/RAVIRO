@@ -99,6 +99,10 @@ void Estimate::correct(const D &dx) {
     rotate(pose, k);
     k += 6;
   }
+  for (auto &lm : landmarks) {
+    lm.p += dx.segment<3>(k);
+    k += 3;
+  }
 }
 void Estimate::update(const M &H, const D &innovation, double sigma) {
   if (!H.rows())
@@ -117,27 +121,62 @@ void Estimate::update(const M &H, const D &innovation, double sigma) {
   correct(dx);
 }
 void Estimate::clone(double time) {
+  int k = firstLandmark(), n = P.rows(), tail = n - k;
   Clone c;
   c.t = time;
   c.rot = x.rot;
   c.p = x.p;
   poses.push_back(c);
-  int k = P.rows();
-  P.conservativeResize(k + 6, k + 6);
-  P.bottomLeftCorner(6, k) = P.topLeftCorner(6, k);
-  P.rightCols(6) = P.leftCols(6);
+  M augmented(n + 6, n + 6);
+  augmented.topLeftCorner(k, k) = P.topLeftCorner(k, k);
+  augmented.topRightCorner(k, tail) = P.topRightCorner(k, tail);
+  augmented.bottomLeftCorner(tail, k) = P.bottomLeftCorner(tail, k);
+  augmented.bottomRightCorner(tail, tail) = P.bottomRightCorner(tail, tail);
+  augmented.block(k, 0, 6, k) = P.topLeftCorner(6, k);
+  augmented.block(0, k, k, 6) = P.topLeftCorner(k, 6);
+  augmented.block(k, k, 6, 6) = P.topLeftCorner(6, 6);
+  augmented.block(k, k + 6, 6, tail) = P.topRightCorner(6, tail);
+  augmented.block(k + 6, k, tail, 6) = P.bottomLeftCorner(tail, 6);
+  P.swap(augmented);
 }
-void Estimate::pop() {
-  poses.pop_front();
-  int k = firstPose(), m = P.rows() - k - 6;
-  P.middleRows(k, m) = P.bottomRows(m).eval();
-  P.middleCols(k, m) = P.rightCols(m).eval();
-  P.conservativeResize(k + m, k + m);
+void Estimate::eraseBlock(int k, int count) {
+  int tail = P.rows() - k - count;
+  P.middleRows(k, tail) = P.bottomRows(tail).eval();
+  P.middleCols(k, tail) = P.rightCols(tail).eval();
+  P.conservativeResize(k + tail, k + tail);
+}
+void Estimate::pop() { erasePose(0); }
+void Estimate::erasePose(size_t i) {
+  eraseBlock(firstPose() + 6 * int(i), 6);
+  poses.erase(poses.begin() + i);
+}
+int Estimate::landmarkIndex(uint64_t id) const {
+  for (size_t i = 0; i < landmarks.size(); ++i)
+    if (landmarks[i].id == id)
+      return firstLandmark() + 3 * int(i);
+  return -1;
+}
+void Estimate::augmentLandmark(const Landmark &lm, const M &A, const R &noise) {
+  // Conditional augmentation: new landmark error A*dx + measurement noise.
+  // Retains all cross-correlation; the old state's marginal is unchanged.
+  M cross = A * P;
+  R variance = cross * A.transpose() + noise;
+  int k = P.rows();
+  P.conservativeResize(k + 3, k + 3);
+  P.bottomLeftCorner(3, k) = cross;
+  P.topRightCorner(k, 3) = cross.transpose();
+  P.bottomRightCorner(3, 3) = variance;
+  landmarks.push_back(lm);
+}
+void Estimate::eraseLandmark(size_t i) {
+  eraseBlock(firstLandmark() + 3 * int(i), 3);
+  landmarks.erase(landmarks.begin() + i);
 }
 Estimator::Estimator(Config c) : cfg(c) {
   if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
         cfg.angular > 0 && cfg.pixel_sigma > 0 && cfg.window >= 3 &&
-        cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500))
+        cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
+        cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20))
     throw std::invalid_argument("invalid estimator configuration");
 }
 void Estimator::advance(double stamp) {
@@ -243,8 +282,13 @@ void Estimator::imu(double time, const V &g, const V &a) {
 std::string Estimator::health() const {
   if (!ready || !scale)
     return "INITIALIZING";
-  if (t - stats.visual > .6 || output.P.block<3, 3>(3, 3).trace() > 1)
+  if (!output.P.allFinite() || output.P.block<3, 3>(3, 3).trace() > 1)
     return "LOST";
+  if (t - stats.visual > .6) {
+    if (t - stats.visual <= 1.5 && t - stats.imu < .05 && stats.mask == 63)
+      return "COASTING";
+    return "LOST";
+  }
   if (stats.mask != 63 || t - *std::min_element(stats.camera_time.begin(),
                                                 stats.camera_time.end()) >
                               .15)

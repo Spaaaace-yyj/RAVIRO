@@ -13,6 +13,32 @@ int main() {
   event.resolve(false);
   check((event.P - origin).norm() < 1e-10,
         "conditioning on zero jump restores prior");
+  // Insert and remove pose clones while landmarks retain the correct layout.
+  Estimate map;
+  map.clone(0);
+  M W = M::Zero(3, map.P.rows());
+  W.block<3, 3>(0, 3).setIdentity();
+  M old = map.P;
+  map.augmentLandmark({1, V(1, 2, 3), 0}, W, .01 * R::Identity());
+  check((map.P.topLeftCorner(old.rows(), old.cols()) - old).norm() < 1e-12,
+        "landmark augmentation preserves prior marginal");
+  check((map.P.bottomLeftCorner(3, old.cols()) - W * old).norm() < 1e-12,
+        "landmark augmentation keeps cross covariance");
+  map.clone(1);
+  check(map.landmarkIndex(1) == map.firstLandmark(), "landmark after clone");
+  D dx = D::Zero(map.P.rows());
+  dx.segment<3>(map.landmarkIndex(1)) = V(.1, .2, .3);
+  map.correct(dx);
+  check((map.landmarks[0].p - V(1.1, 2.2, 3.3)).norm() < 1e-12,
+        "landmark correction");
+  M before = map.P;
+  map.propose();
+  map.resolve(false);
+  check((map.P - before).norm() < 1e-10, "landmark preserved across jump");
+  map.pop();
+  map.eraseLandmark(0);
+  map.pop();
+  check(map.P.rows() == 24, "landmark and clone removal");
   Estimate x;
   x.P.setZero();
   x.x.a = V(1, 0, 0);

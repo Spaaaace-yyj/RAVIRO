@@ -16,7 +16,7 @@ struct Trial {
   std::string name;
   double sum = 0, peak = 0, vel = 0, end = 0, att = 0;
   int count = 0, lost = 0, plane_frames = 0, mono_frames = 0, stereo_frames = 0,
-      right_frames = 0, healthy_frames = 0;
+      right_frames = 0, healthy_frames = 0, map_frames = 0, coasting = 0;
   void score(mjData *d) {
     if (!e.ready || d->time < .4)
       return;
@@ -73,6 +73,8 @@ extern "C" int simulate(const char *file, int down, int shock) {
       cases = {"full", "left", "right", "mono", "tof", "imu", "launch"};
     if (shock == 4 || shock == 5)
       cases = {"white_left", "white_right", "white_both"};
+    if (shock == 6)
+      cases = {"mono_imu", "left_imu", "right_imu", "all_blind"};
     if (shock == 1)
       cases.insert(cases.end(),
                    {"cam_gap", "imu_gap", "joint_gap", "gyro_clip", "long"});
@@ -91,7 +93,10 @@ extern "C" int simulate(const char *file, int down, int shock) {
       return Eigen::Map<V>(d->sensordata +
                            m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, name)]);
     };
-    for (int step = 0; step <= (shock >= 4 ? 3500 : 1500); step++) {
+    for (int step = 0; step <= (shock == 6   ? 11000
+                                : shock >= 4 ? 3500
+                                             : 1500);
+         step++) {
       double time = d->time;
       auto *force = d->xfrc_applied + 6 * rig.BaseBody();
       double u = time - .4;
@@ -110,6 +115,17 @@ extern "C" int simulate(const char *file, int down, int shock) {
         force[1] = u > 0 ? .25 * std::sin(3 * u) : 0;
         force[2] = 9.81;
         force[5] = 0;
+      }
+      if (shock == 6) {
+        // Move first to establish independent monocular depths, then hover
+        // under truth-based simulation-only velocity damping, with no ToF.
+        // Resume translation before restoring sensors.
+        const double move =
+            (time > .4 && time < 2.5) || (time > 17. && time < 19.) ? .45 : 0.;
+        force[0] = 3.0 * (move - d->qvel[0]);
+        force[1] = -3.0 * d->qvel[1];
+        force[2] = 9.81 - 3.0 * d->qvel[2] - 4.0 * (d->qpos[2] - 1.25);
+        force[5] = 0.;
       }
       if (shock == 2) {
         force[0] = 0;
@@ -149,13 +165,17 @@ extern "C" int simulate(const char *file, int down, int shock) {
         if (!dropimu)
           e.imu(time, (test.name == "gyro_clip" && blind) ? V(35, 35, 35) : g,
                 a);
+        bool long_blind = shock == 6 && time >= 3. && time < 20.;
         if (depth && !(gap && test.name == "tof") && !launch) {
           auto &k = e.cam[3];
           k.fx = tf.fx;
           k.fy = tf.fy;
           k.cx = tf.cx;
           k.cy = tf.cy;
-          e.range(time, cv::Mat(8, 8, CV_32FC1, tf.ranges.data()));
+          if (long_blind)
+            e.range(time, cv::Mat(8, 8, CV_32FC1, cv::Scalar(100)));
+          else
+            e.range(time, cv::Mat(8, 8, CV_32FC1, tf.ranges.data()));
         }
         if (take) {
           std::array<cv::Mat, 3> imgs;
@@ -171,7 +191,13 @@ extern "C" int simulate(const char *file, int down, int shock) {
                                                                 "mono"}[i]))
               continue;
             imgs[i] = cv::Mat(f.height, f.width, CV_8U, f.gray.data());
-            if (shock >= 4 && time >= 1. && time < 6. &&
+            if (long_blind && ((test.name == "mono_imu" && i != 2) ||
+                               (test.name == "left_imu" && i != 0) ||
+                               (test.name == "right_imu" && i != 1) ||
+                               test.name == "all_blind"))
+              imgs[i] = cv::Mat(f.height, f.width, CV_8U,
+                                cv::Scalar(i == 1 ? 0 : 255));
+            if ((shock == 4 || shock == 5) && time >= 1. && time < 6. &&
                 ((i == 0 &&
                   (test.name == "white_left" || test.name == "white_both")) ||
                  (i == 1 &&
@@ -181,8 +207,11 @@ extern "C" int simulate(const char *file, int down, int shock) {
           if (!blind || (test.name != "cam_gap" && test.name != "joint_gap"))
             e.images(time, imgs);
           test.score(d);
-          if (shock >= 4 && time > 1.5 && time < 6.) {
+          if ((shock == 4 || shock == 5) && time > 1.5 && time < 6. ||
+              shock == 6 && time > 3.5 && time < 20.) {
             test.lost += e.health() == "LOST";
+            test.coasting += e.health() == "COASTING";
+            test.map_frames += e.stats.visual_map >= 5;
             test.healthy_frames += e.health() == "TRACKING";
             test.right_frames += e.stats.features[1] >= 5;
             test.plane_frames += e.stats.visual_plane >= 5;
@@ -210,17 +239,33 @@ extern "C" int simulate(const char *file, int down, int shock) {
              sqrt(test.att / test.count) * 57.29578, s.stereo, s.mono, s.right,
              s.planes, s.clips, s.events, s.confirmed, s.rejected, s.score,
              e.health().c_str());
+      if (shock == 6) {
+        printf("long dropout lost=%d coasting=%d map_frames=%d mono_frames=%d "
+               "healthy_frames=%d map_added=%d\n",
+               test.lost, test.coasting, test.map_frames, test.mono_frames,
+               test.healthy_frames, s.map_added);
+        if (!e.scale || test.healthy_frames ||
+            (test.name != "all_blind" &&
+             (e.health() != "TRACKING" || (test.lost || test.map_frames < 100 ||
+                                           rms > .15 || test.peak > .3))) ||
+            (test.name == "all_blind" && !test.lost))
+          fail = 1;
+        continue;
+      }
       if (shock >= 4) {
         printf("occlusion lost=%d plane_frames=%d mono_frames=%d "
-               "stereo_frames=%d right_frames=%d healthy_frames=%d\n",
+               "stereo_frames=%d right_frames=%d healthy_frames=%d "
+               "map_frames=%d coasting=%d\n",
                test.lost, test.plane_frames, test.mono_frames,
-               test.stereo_frames, test.right_frames, test.healthy_frames);
+               test.stereo_frames, test.right_frames, test.healthy_frames,
+               test.map_frames, test.coasting);
         const bool must_track = test.name != "white_both" || !down;
         if ((test.name == "white_left" && test.right_frames < 50) ||
             test.healthy_frames || !e.scale || !e.stats.planes ||
             !e.stats.stereo || e.health() != "TRACKING" ||
             (must_track &&
-             (test.lost || (shock == 4 && test.plane_frames < 50) ||
+             (test.lost ||
+              (shock == 4 && test.plane_frames + test.map_frames < 50) ||
               test.stereo_frames ||
               (!down && shock == 4 && test.mono_frames < 50) || rms > .12 ||
               test.peak > .25)))

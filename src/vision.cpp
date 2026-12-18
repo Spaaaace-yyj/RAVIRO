@@ -180,7 +180,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           J.middleCols(21, 2) =
               (J.middleCols(21, 2) * B1.transpose() * B0 / raw.norm()).eval();
         }
-        for (int j = s.firstPose(); j < n; j += 6)
+        for (int j = s.firstPose(); j < s.firstLandmark(); j += 6)
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
       }
@@ -207,10 +207,11 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       return;
     }
     // Retain plane columns as well as pose columns for plane-assisted tracks.
-    int d = n - 21, l = std::min(k, d);
-    Eigen::HouseholderQR<M> qr(H.topRightCorner(k, d));
+    int d = s.firstLandmark() - 21, l = std::min(k, d);
+    Eigen::HouseholderQR<M> qr(H.block(0, 21, k, d));
     M B = M::Zero(l, n);
-    B.rightCols(d) = qr.matrixQR().topRows(l).triangularView<Eigen::Upper>();
+    B.middleCols(21, d) =
+        qr.matrixQR().topRows(l).triangularView<Eigen::Upper>();
     D y = qr.householderQ().adjoint() * z.head(k);
     M C = base.P * B.transpose(), S = B * C;
     S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
@@ -238,11 +239,11 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         stats.visual_by_camera[i] += used[i];
       if (planar >= 5)
         stats.plane_metric = t;
-      if (current >= 5)
+      if (stats.visual_tracks >= 5)
         stats.visual_result = "fused";
-      if (current >= 5)
+      if (stats.visual_tracks >= 5)
         stats.visual = t;
-      if (now_stereo >= 5) {
+      if (stats.visual_stereo >= 5) {
         stats.metric = t;
         scale = true;
       }

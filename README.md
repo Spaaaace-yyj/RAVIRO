@@ -60,7 +60,7 @@ ros2 launch drone_sim sim.launch.py joy:=false \
 | /tf | odom → base_link，可在配置关闭，避免重复 TF 发布 |
 | /raviro/status | std_msgs/String，健康状态、运动模式、累计计数、观测年龄和 reset_id |
 
-`INITIALIZING` 和 `LOST` 时停止发布里程计。`DEGRADED` 时保留带时间戳的估计。状态数据中的 stereo、mono、right 统计已结束并融合的轨迹，planes 统计有效平面帧，clips 包含饱和和非有限轴。jumps 是候选计数，confirmed、rejected、uncertain 是判别结果。年龄以秒计，首次观测前使用大于等于 100 的哨兵值。scale 表示本次初始化中曾建立双目尺度，当前可用性还需结合健康状态判断。
+`INITIALIZING` 时不输出米制里程计。初始化完成后，仿真配置默认 `publish_prediction: true`，即使进入 COASTING/LOST 也继续发布有限的预测位姿、协方差和状态；`pose_valid=0 predicted=1` 表示不能当作可靠定位使用。节点本身默认 `publish_prediction: false`（非仿真配置），只发布 TRACKING/DEGRADED。状态数据中的 stereo、mono、right 统计已结束并融合的轨迹，planes 统计有效平面帧，clips 包含饱和和非有限轴。jumps 是候选计数，confirmed、rejected、uncertain 是判别结果。年龄以秒计，首次观测前使用大于等于 100 的哨兵值。scale 表示本次初始化中曾建立双目尺度，当前可用性还需结合健康状态判断。
 
 `config/sim.yaml` 中默认重排 40 ms，按采集时刻输出，没有外推到系统当前时刻。缓存上限 512 个不同时间，过晚数据计入 late。若所有传感器均停止，消息也会停止，下游必须单独检查时间戳超时。仿真回退或已处理数据间隔大于 1 s 时清空状态并增加 reset_id。配置文件可通过 `ros2 launch raviro raviro.launch.py config:=/absolute/path.yaml` 覆盖。
 
@@ -101,4 +101,12 @@ TRACK 中的特征和 ToF 内点数保留最近处理帧的结果，断流时请
 
 - `features(L/R/M)` 是检测/跟踪数，不代表成功融合；`used(L/R/M)` 是最近图像时刻实际接受的轨迹数（双目轨迹按左目计，右目独立跟踪按右目计），`plane_visual` 统计使用共视 ToF 平面辅助的视觉轨迹，`blank(L/R/M)` 表示最近收到的对应图像是否近似纯色。
 - 遮挡双目任一眼时，健康相机继续跟踪。在存在可观测视觉几何时，预期 DEGRADED 并继续输出里程计，移除遮挡后恢复 TRACKING。`metric` 融合年龄指最近双目尺度约束，`plane_metric` 指最近至少 5 条平面辅助视觉轨迹融合的年龄，两者不混淆。
-- 下视相机与下视 ToF 共视且地面近似平面时，低视差视觉可借助软平面关联。仅剩与 ToF 不共视的单目、相机静止且无足够视差时，不能保证维持跟踪。LOST 时保持原有停止发布策略。
+- 下视相机与下视 ToF 共视且地面近似平面时，低视差视觉可借助软平面关联。仅剩与 ToF 不共视且尚未建立成熟路标的单目时，静止仍不能保证维持跟踪。LOST 的连续预测输出由 `publish_prediction` 控制，不表示定位有效。
+
+
+### 持久化路标与单目退化
+
+- 每个参考相机最多保留 `landmarks_per_camera`（默认 8）个独立三维路标。已建立可靠尺度、三角化和相对深度不确定度合格的活跃轨迹可升级至持久路标，不随 0.32 s 普通轨迹窗口消失。其位置及与位姿的交叉协方差进入状态，后续只吸收新像素。跟踪丢失或创新门控失败即移除，不进行全局重定位。左目失效时，已有右目像素对应的成熟路标通过上一个右图像交给右目独立跟踪，不复制地图点。
+- 当双目尺度约束近期不可用、当前健康相机的路标不足时，可暂时保留一个老锚帧，低基线时淘汰次老帧，仍限制在默认 8 个位姿内，锚帧最多保留 1.2 s。纯静止且没有成熟深度时，并不会伪造平移观测。
+- `[TRACK]` 的 `map(L/R/M)` 为三路仍跟踪的成熟地图点数，`map_visual` 为当前图像实际使用的地图点数；status 的 `map_added`、`map_rejected`、`retained_anchors` 分别为累计升级数、门控拒绝数、锚帧保留次数。
+- `COASTING` 表示视觉缺少超过 0.6 s、但距最后视觉不超过 1.5 s，且 IMU 全轴有效和位置协方差合格。超出则 LOST。正常单目 VIO 应保持 DEGRADED，而不是 COASTING。真实飞控使用前必须验证状态、协方差和时间戳，并在无效时采取独立安全策略；ROS Odometry 消息本身没有 validity 字段，PX4 不会自动读取此字符串。

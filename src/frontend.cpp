@@ -1,4 +1,5 @@
 #include "raviro.hpp"
+#include <algorithm>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 namespace raviro {
@@ -49,8 +50,11 @@ void Frontend::track(double time, int id, const cv::Mat &img,
   if (int(tracks.size()) < limit) {
     Points extra;
     cv::goodFeaturesToTrack(img, extra, limit - tracks.size(), .008, 13, mask);
-    for (auto pt : extra)
-      tracks.push_back({{time, id, pt}});
+    for (auto pt : extra) {
+      Track tr{{time, id, pt}};
+      tr.id = (++next_id) * 3 + id;
+      tracks.push_back(std::move(tr));
+    }
   }
   if (!tracks.empty() && !right.empty() && right.size() == img.size()) {
     p.clear();
@@ -85,11 +89,48 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   }
   stats.features.fill(0);
   stats.visual_by_camera.fill(0);
-  stats.visual_plane = 0;
+  stats.visual_plane = stats.visual_map = 0;
   stats.visual_tracks = stats.visual_stereo = stats.visual_candidates = 0;
   stats.visual_result = "insufficient geometry";
   prior.clone(time);
+  // In fallback, preserve ONE older geometric anchor (bounded by the same
+  // clone budget) when the newer poses have small translation baseline.
+  // Marginalize the next-oldest pose instead and discard its unused pixels.
+  int live_map = 0;
+  for (const auto &lm : prior.landmarks)
+    live_map += !usable[lm.camera].empty();
+  bool keep_anchor =
+      scale && !prior.jump.size() && live_map < 5 && t - stats.metric > .12 &&
+      prior.poses.size() > size_t(cfg.window) &&
+      time - prior.poses.front().t < 1.2 &&
+      (prior.poses.front().p - prior.poses.back().p).norm() < .12 &&
+      std::any_of(
+          usable.begin(), usable.end(),
+          [](const cv::Mat &img) { return !img.empty(); });
+  double victim = keep_anchor ? prior.poses[1].t : prior.poses.front().t;
   std::vector<Track> done, active;
+  // If the reference eye disappears, hand off mature stereo landmarks to
+  // their already-observed right pixels and previous right image. Do not
+  // duplicate the landmark or its already-consumed image observation.
+  if (usable[0].empty() && !usable[1].empty() && !front[1].last.empty()) {
+    auto &left = front[0].tracks;
+    auto &right = front[1];
+    for (auto it = left.begin(); it != left.end();) {
+      int k = prior.landmarkIndex(it->id);
+      auto obs = std::find_if(it->rbegin(), it->rend(), [&](const Sample &u) {
+        return u.camera == 1 && u.t == right.stamp;
+      });
+      if (k >= 0 && obs != it->rend()) {
+        Track tr{*obs};
+        tr.id = it->id;
+        prior.landmarks[(k - prior.firstLandmark()) / 3].camera = 1;
+        right.tracks.push_back(std::move(tr));
+        it = left.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   for (int i = 0; i < 3; i++) {
     auto &f = front[i];
     if (!usable[i].empty())
@@ -103,7 +144,8 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       for (auto &tr : f.tracks)
         done.push_back(std::move(tr));
       f.tracks.clear();
-      f.last.release();
+      f.last = usable[i].clone();
+      f.stamp = time;
     } else if (!usable[i].empty()) {
       f.track(time, i, usable[i], i == 0 ? usable[1] : cv::Mat(), cfg.features,
               done);
@@ -118,23 +160,94 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       for (auto it = tr.rbegin(); it != tr.rend() && it->t == time; ++it)
         stats.features[it->camera]++;
     for (auto it = f.tracks.begin(); it != f.tracks.end();) {
-      if (time - it->front().t >= .32 ||
-          (int(prior.poses.size()) > cfg.window &&
-           it->front().t <= prior.poses.front().t)) {
-        done.push_back(std::move(*it));
-        it = f.tracks.erase(it);
+      const bool mapped = prior.landmarkIndex(it->id) >= 0;
+      if (mapped) {
+        // Current observation only: old samples were consumed at promotion or
+        // previous map updates, and must never enter the structureless factor.
+        if (it->back().t == time) {
+          if (!observeLandmark(*it)) {
+            it = f.tracks.erase(it);
+            continue;
+          }
+          it->erase(it->begin(),
+                    std::find_if(it->begin(), it->end(),
+                                 [&](const Sample &u) { return u.t == time; }));
+        }
+        if (time - it->back().t > .25) {
+          it = f.tracks.erase(it);
+          continue;
+        }
+      } else if (keep_anchor) {
+        // The KLT reference pixel must still correspond to f.last. If the
+        // removed clone is its last observation (asynchronous missing stream),
+        // finish the track rather than track from a pixel in an older image.
+        if (it->back().t == victim) {
+          done.push_back(std::move(*it));
+          it = f.tracks.erase(it);
+          continue;
+        }
+        // For low parallax, try to mature the live track with old+new views.
+        // Dropped pixels are not fused, and no map measurements are reused.
+        if (time - it->front().t >= .20 && promote(*it)) {
+          it->erase(it->begin(),
+                    std::find_if(it->begin(), it->end(),
+                                 [&](const Sample &u) { return u.t == time; }));
+        } else {
+          it->erase(
+              std::remove_if(it->begin(), it->end(),
+                             [&](const Sample &u) { return u.t == victim; }),
+              it->end());
+          if (it->empty()) {
+            it = f.tracks.erase(it);
+            continue;
+          }
+          active.push_back(*it);
+        }
+      } else if (time - it->front().t >= .32 ||
+                 (int(prior.poses.size()) > cfg.window &&
+                  it->front().t <= prior.poses.front().t)) {
+        // A mature, live track becomes a correlated landmark instead of
+        // being discarded. No old pixels may be fused again.
+        if (promote(*it)) {
+          it->erase(it->begin(),
+                    std::find_if(it->begin(), it->end(),
+                                 [&](const Sample &u) { return u.t == time; }));
+        } else {
+          done.push_back(std::move(*it));
+          it = f.tracks.erase(it);
+          continue;
+        }
       } else {
         active.push_back(*it);
-        ++it;
       }
+      ++it;
     }
+  }
+  done.erase(std::remove_if(done.begin(), done.end(),
+                            [&](const Track &tr) {
+                              return prior.landmarkIndex(tr.id) >= 0;
+                            }),
+             done.end());
+  pruneLandmarks();
+  if (stats.visual_tracks >= 5) {
+    stats.visual = t;
+    stats.visual_result = "map fused";
+  }
+  if (stats.visual_stereo >= 5) {
+    stats.metric = t;
+    scale = true;
   }
   // Only terminated tracks enter the persistent prior. Refit open tracks from
   // scratch.
   fuse(prior, done, true);
-  while (prior.poses.size() > 1 && (int(prior.poses.size()) > cfg.window ||
-                                    time - prior.poses.front().t >= .32))
-    prior.pop();
+  if (keep_anchor) {
+    prior.erasePose(1);
+    stats.retained_anchors++;
+  } else {
+    while (prior.poses.size() > 1 && (int(prior.poses.size()) > cfg.window ||
+                                      time - prior.poses.front().t >= .32))
+      prior.pop();
+  }
   output = prior;
   fuse(output, active, false);
 }

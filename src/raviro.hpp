@@ -1,6 +1,7 @@
 #pragma once
 #include <Eigen/Dense>
 #include <array>
+#include <cstdint>
 #include <deque>
 #include <opencv2/core.hpp>
 #include <string>
@@ -21,7 +22,7 @@ struct Camera : Pose {
 struct Config {
   double accel_limit = 156.96, gyro_limit = 34.9, jerk = 10, angular = 3,
          pixel_sigma = .65;
-  int features = 70, window = 8;
+  int features = 70, window = 8, landmarks_per_camera = 8;
   bool jump = true;
 };
 struct State : Pose {
@@ -32,16 +33,25 @@ struct Sample {
   int camera;
   cv::Point2f pixel;
 };
-using Track = std::vector<Sample>;
+struct Track : std::vector<Sample> {
+  using std::vector<Sample>::vector;
+  uint64_t id = 0;
+};
 struct Frontend {
   cv::Mat last;
   std::vector<Track> tracks;
   double stamp = -1;
+  uint64_t next_id = 0;
   void track(double, int, const cv::Mat &, const cv::Mat &, int,
              std::vector<Track> &);
 };
 struct Clone : Pose {
   double t;
+};
+struct Landmark {
+  uint64_t id;
+  V p;
+  int camera;
 };
 struct Estimate {
   State x;
@@ -55,12 +65,19 @@ struct Estimate {
   V n = V::UnitZ();
   double d = 0;
   std::deque<Clone> poses;
+  std::vector<Landmark> landmarks;
+  int firstLandmark() const { return firstPose() + 6 * int(poses.size()); }
+  int landmarkIndex(uint64_t id) const;
+  void augmentLandmark(const Landmark &, const M &A, const R &noise);
+  void eraseLandmark(size_t);
+  void eraseBlock(int, int);
   Estimate();
   void propagate(double dt, const Config &);
   void correct(const D &);
   void update(const M &, const D &, double sigma);
   void clone(double);
   void pop();
+  void erasePose(size_t);
 };
 struct Stats {
   int clips = 0, events = 0, planes = 0, stereo = 0, mono = 0, right = 0,
@@ -73,7 +90,9 @@ struct Stats {
   // Current-time accepted tracks, grouped by the reference camera.
   std::array<int, 3> visual_by_camera = {0, 0, 0};
   std::array<bool, 3> blank = {false, false, false};
-  int visual_plane = 0;
+  int visual_plane = 0, visual_map = 0, map_added = 0, map_rejected = 0;
+  int map_count = 0, retained_anchors = 0;
+  std::array<int, 3> maps_by_camera{};
   double plane_metric = -100, plane_since = -100;
   std::string tof_result = "waiting", visual_result = "waiting";
   std::array<double, 3> camera_time = {-100, -100, -100};
@@ -102,6 +121,9 @@ private:
   void advance(double);
   void decide();
   void fuse(Estimate &, const std::vector<Track> &, bool);
+  bool promote(const Track &);
+  bool observeLandmark(const Track &);
+  void pruneLandmarks();
 };
 R skew(const V &);
 R expSO3(const V &);

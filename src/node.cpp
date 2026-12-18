@@ -48,6 +48,7 @@ class Node : public rclcpp::Node {
   const std::array<const char *, 5> labels = {"left", "right", "mono", "tof",
                                               "imu"};
   double log_period = 1.0;
+  bool publish_prediction = false;
   Tick::time_point last_log = Tick::now();
   uint64_t odom_count = 0, previous_odom = 0, batches = 0;
   double total_ms = 0, max_ms = 0, visual_ms = 0, tof_ms = 0;
@@ -103,7 +104,7 @@ class Node : public rclcpp::Node {
     auto &s = filter.stats;
     const auto current = filter.health();
     if (current != previous_health) {
-      if (current == "LOST" || current == "DEGRADED")
+      if (current == "LOST" || current == "DEGRADED" || current == "COASTING")
         RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 250,
                              "[STATE] %s -> %s (see sensor/update summary)",
                              previous_health.c_str(), current.c_str());
@@ -124,7 +125,7 @@ class Node : public rclcpp::Node {
     if (filter.scale && !logged_scale) {
       logged_scale = true;
       RCLCPP_INFO(get_logger(), "[INIT] Metric stereo scale established, "
-                                "odometry enabled when tracking");
+                                "continuous odometry enabled");
     }
     if (filter.ready && s.mask != previous_mask) {
       // Saturation can chatter at sample rate. Always expose the first failure
@@ -202,12 +203,14 @@ class Node : public rclcpp::Node {
     RCLCPP_INFO(
         get_logger(),
         "[TRACK] %s scale=%d features(L/R/M)=%d/%d/%d visual=%d stereo=%d "
-        "used(L/R/M)=%d/%d/%d plane_visual=%d blank(L/R/M)=%d/%d/%d "
+        "used(L/R/M)=%d/%d/%d plane_visual=%d map_visual=%d "
+        "map(L/R/M)=%d/%d/%d blank(L/R/M)=%d/%d/%d "
         "candidates=%d (%s) ToF=%d/64 inliers=%d (%s) imu_mask=0x%02x clips=%d",
         filter.health().c_str(), int(filter.scale), s.features[0],
         s.features[1], s.features[2], s.visual_tracks, s.visual_stereo,
         s.visual_by_camera[0], s.visual_by_camera[1], s.visual_by_camera[2],
-        s.visual_plane, int(s.blank[0]), int(s.blank[1]), int(s.blank[2]),
+        s.visual_plane, s.visual_map, s.maps_by_camera[0], s.maps_by_camera[1],
+        s.maps_by_camera[2], int(s.blank[0]), int(s.blank[1]), int(s.blank[2]),
         s.visual_candidates, s.visual_result.c_str(), s.tof_valid,
         s.tof_inliers, s.tof_result.c_str(), s.mask, s.clips);
     if (filter.ready && filter.scale && (filter.health() != "TRACKING")) {
@@ -420,7 +423,12 @@ class Node : public rclcpp::Node {
         << " confirmed=" << s.confirmed << " rejected=" << s.rejected
         << " uncertain=" << s.uncertain << " score=" << s.score
         << " late=" << late << " reset_id=" << resets << " imu_mask=" << s.mask
-        << " plane_visual=" << s.visual_plane
+        << " plane_visual=" << s.visual_plane << " map_visual=" << s.visual_map
+        << " map_count=" << s.map_count << " map_added=" << s.map_added
+        << " map_rejected=" << s.map_rejected
+        << " retained_anchors=" << s.retained_anchors << " pose_valid="
+        << (f.health() == "TRACKING" || f.health() == "DEGRADED")
+        << " predicted=" << (f.health() == "COASTING" || f.health() == "LOST")
         << " mono_used=" << s.visual_by_camera[2]
         << " age_left=" << f.t - s.camera_time[0]
         << " age_right=" << f.t - s.camera_time[1]
@@ -429,7 +437,9 @@ class Node : public rclcpp::Node {
     Status st;
     st.data = out.str();
     status->publish(st);
-    if (!f.ready || !f.scale || f.health() == "LOST" ||
+    if (!f.ready || !f.scale ||
+        (!publish_prediction &&
+         (f.health() == "LOST" || f.health() == "COASTING")) ||
         std::abs(f.t - stamp * 1e-9) > 1e-6)
       return;
     const auto &x = f.output.x;
@@ -468,8 +478,8 @@ class Node : public rclcpp::Node {
     J.block<3, 3>(6, 12) = -b.rot * skew(lever);
     J.block<3, 3>(9, 12) = b.rot;
     M cov = J * f.output.P.topLeftCorner(21, 21) * J.transpose();
-    if (!cov.allFinite() || !p.allFinite() || !v.allFinite() ||
-        !w.allFinite()) {
+    if (!cov.allFinite() || !q.coeffs().allFinite() || !p.allFinite() ||
+        !v.allFinite() || !w.allFinite()) {
       RCLCPP_ERROR_THROTTLE(
           get_logger(), steady_clock_, 1000,
           "[EST] Non-finite state/covariance, suppressing odometry");
@@ -502,6 +512,9 @@ public:
     cfg.gyro_limit = declare_parameter("gyro_limit", cfg.gyro_limit);
     cfg.window = declare_parameter("window", cfg.window);
     cfg.features = declare_parameter("features", cfg.features);
+    cfg.landmarks_per_camera =
+        declare_parameter("landmarks_per_camera", cfg.landmarks_per_camera);
+    publish_prediction = declare_parameter("publish_prediction", false);
     cfg.jump = declare_parameter("jump", true);
     cfg.jerk = declare_parameter("jerk", cfg.jerk);
     cfg.angular = declare_parameter("angular", cfg.angular);

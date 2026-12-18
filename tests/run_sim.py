@@ -10,7 +10,7 @@ try:
     module = C.CDLL(str(Path(sys.argv[1]).resolve()))
     module.simulate.argtypes = [C.c_char_p, C.c_int, C.c_int]
     failures = [module.simulate(sys.argv[2].encode(), down, shock)
-                for shock in (0, 1, 2, 3, 4, 5) for down in (0, 1)]
+                for shock in (0, 1, 2, 3, 4, 5, 6) for down in (0, 1)]
 finally:
     context.free()
 raise SystemExit(int(any(failures)))
