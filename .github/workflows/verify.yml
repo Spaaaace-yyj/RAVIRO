@@ -64,15 +64,19 @@ jobs:
         run: |
           source install/setup.bash
           export ROS_DOMAIN_ID=92
+          export RCUTILS_LOGGING_BUFFERED_STREAM=0
           sim=src/simulator/src/drone_sim
           for layout in front down; do
+            # Reduce software EGL rendering load so the wall-clock driven
+            # integration pilot has time to fly a measurable trajectory.
+            sed '/  ros__parameters:/a\    camera.width: 320\n    camera.height: 240' "$sim/config/sensors_${layout}_stereo.yaml" > "/tmp/sensors_${layout}.yaml"
             setsid ros2 launch raviro raviro.launch.py log_level:=debug > "/tmp/raviro_${layout}.log" 2>&1 &
             node=$!
             python3 src/raviro/tests/check_ros.py &
             observer=$!
-            trap 'kill -TERM -- "-$node" || true' EXIT
+            trap 'kill -TERM -- "-$node" || true; tail -80 "/tmp/raviro_${layout}.log"' EXIT
             sleep 1
-            python3 "$sim/tests/run_egl_integration.py" build/drone_sim/libros_integration_runner.so --duration 16 --sensors "$sim/config/sensors_${layout}_stereo.yaml"
+            python3 "$sim/tests/run_egl_integration.py" build/drone_sim/libros_integration_runner.so --duration 16 --sensors "/tmp/sensors_${layout}.yaml"
             wait "$observer"
             kill -TERM -- "-$node"
             wait "$node" || true
