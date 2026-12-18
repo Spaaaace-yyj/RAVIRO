@@ -6,6 +6,13 @@ void check(bool ok, const char *detail) {
     throw std::runtime_error(detail);
 }
 int main() {
+  Estimate event;
+  event.clone(0);
+  auto origin = event.P;
+  event.propose();
+  event.resolve(false);
+  check((event.P - origin).norm() < 1e-10,
+        "conditioning on zero jump restores prior");
   Estimate x;
   x.P.setZero();
   x.x.a = V(1, 0, 0);
@@ -46,7 +53,7 @@ int main() {
     e.output.clone(i);
     e.output.pop();
   }
-  check(e.output.P.rows() == 24, "marginal size");
+  check(e.output.P.rows() == e.output.firstPose(), "marginal size");
   std::cout
       << "motion, saturation, plane augmentation, marginalization passed\n";
 }

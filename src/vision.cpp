@@ -26,8 +26,10 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
     R N = R::Identity() - dir * dir.transpose();
     A += N;
     b += N * o;
-    views.push_back(
-        {24 + 6 * int(it - s.poses.begin()), &c, &*it, {u.pixel.x, u.pixel.y}});
+    views.push_back({s.firstPose() + 6 * int(it - s.poses.begin()),
+                     &c,
+                     &*it,
+                     {u.pixel.x, u.pixel.y}});
     if (u.camera != tr.front().camera)
       stereo = true;
   }
@@ -98,7 +100,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       if (!factor(s, cam, tr, J, r, stereo))
         continue;
       if (pass) {
-        for (int j = 24; j < n; j += 6)
+        for (int j = s.firstPose(); j < n; j += 6)
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
       }
@@ -123,7 +125,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     }
     // QR compress only the clone columns. Correlation carries corrections to
     // a,w,v and biases.
-    int d = n - 24, l = std::min(k, d);
+    int d = n - s.firstPose(), l = std::min(k, d);
     Eigen::HouseholderQR<M> qr(H.topRightCorner(k, d));
     M B = M::Zero(l, n);
     B.rightCols(d) = qr.matrixQR().topRows(l).triangularView<Eigen::Upper>();

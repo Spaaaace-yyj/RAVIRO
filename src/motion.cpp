@@ -92,7 +92,9 @@ void Estimate::correct(const D &dx) {
     P.middleCols(21, 2) = (P.middleCols(21, 2) * J.transpose()).eval();
   }
   d += dx[23];
-  int k = 24;
+  if (jump.size())
+    jump += dx.segment(24, 9);
+  int k = firstPose();
   for (auto &pose : poses) {
     rotate(pose, k);
     k += 6;
@@ -127,10 +129,10 @@ void Estimate::clone(double time) {
 }
 void Estimate::pop() {
   poses.pop_front();
-  int m = P.rows() - 30;
-  P.middleRows(24, m) = P.bottomRows(m).eval();
-  P.middleCols(24, m) = P.rightCols(m).eval();
-  P.conservativeResize(24 + m, 24 + m);
+  int k = firstPose(), m = P.rows() - k - 6;
+  P.middleRows(k, m) = P.bottomRows(m).eval();
+  P.middleCols(k, m) = P.rightCols(m).eval();
+  P.conservativeResize(k + m, k + m);
 }
 Estimator::Estimator(Config c) : cfg(c) {
   if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
@@ -151,6 +153,7 @@ void Estimator::advance(double stamp) {
     dt -= h;
   }
   t = stamp;
+  decide();
 }
 void Estimator::imu(double time, const V &g, const V &a) {
   if (!ready) {
@@ -183,16 +186,13 @@ void Estimator::imu(double time, const V &g, const V &a) {
   for (int i = 0; i < 3; i++)
     if (std::isfinite(a[i]) && std::abs(a[i]) >= .995 * cfg.accel_limit)
       clipped = true;
-  // Marginalize a finite Gaussian jump at fixed pose. Gyro clipping alone
-  // cannot propose a collision.
-  if (cfg.jump && clipped && time - stats.event > .06) {
+  // Saturation proposes an event. Never infer a signed impulse from a rail.
+  if (cfg.jump && clipped && !prior.jump.size() && time - stats.event > .12) {
     stats.events++;
     stats.event = time;
-    for (auto *s : {&prior, &output}) {
-      s->P.diagonal().segment<3>(6).array() += 4;
-      s->P.diagonal().segment<3>(9).array() += 100;
-      s->P.diagonal().segment<3>(12).array() += 9;
-    }
+    stats.score = 0;
+    prior.propose();
+    output.propose();
   }
   for (auto *s : {&prior, &output}) {
     M H = M::Zero(6, s->P.cols());
@@ -235,7 +235,7 @@ std::string Estimator::health() const {
   if (t - stats.visual > .6 || output.P.block<3, 3>(3, 3).trace() > 1)
     return "LOST";
   if (t - stats.visual > .12 || t - stats.metric > .3 || t - stats.imu > .05 ||
-      t - stats.tof > .25 || t - stats.event < .2)
+      t - stats.tof > .25 || output.jump.size() || t - stats.event < .2)
     return "DEGRADED";
   return "TRACKING";
 }

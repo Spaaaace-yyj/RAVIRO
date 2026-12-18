@@ -167,14 +167,17 @@ class Node : public rclcpp::Node {
     auto &s = f.stats;
     std::ostringstream out;
     out << f.health() << " mode="
-        << (f.t - s.event < .06  ? "SUSPECTED_IMPACT"
+        << (f.output.jump.size() ? "SUSPECTED_IMPACT"
             : f.t - s.event < .2 ? "RECOVERY"
                                  : "SMOOTH")
         << " scale=" << f.scale << " stereo=" << s.stereo << " mono=" << s.mono
         << " right=" << s.right << " planes=" << s.planes
-        << " clips=" << s.clips << " jumps=" << s.events << " late=" << late
-        << " reset_id=" << resets << " age_imu=" << f.t - s.imu
-        << " age_visual=" << f.t - s.visual << " age_tof=" << f.t - s.tof;
+        << " clips=" << s.clips << " jumps=" << s.events
+        << " confirmed=" << s.confirmed << " rejected=" << s.rejected
+        << " uncertain=" << s.uncertain << " score=" << s.score
+        << " late=" << late << " reset_id=" << resets
+        << " age_imu=" << f.t - s.imu << " age_visual=" << f.t - s.visual
+        << " age_tof=" << f.t - s.tof;
     Status st;
     st.data = out.str();
     status->publish(st);
@@ -250,7 +253,8 @@ public:
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
     filter = Estimator(cfg);
-    hold = 1000000LL * std::clamp(declare_parameter("reorder_ms", 40), 1, 300);
+    hold = 1000000LL *
+           std::clamp<int64_t>(declare_parameter("reorder_ms", 40), 1, 300);
     odom = create_publisher<Odom>("/raviro/odometry", 10);
     status = create_publisher<Status>("/raviro/status", 10);
     if (declare_parameter("publish_tf", true))

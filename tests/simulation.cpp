@@ -12,6 +12,7 @@ void pose(Camera &c, const drone::SensorPose &p) {
 }
 struct Trial {
   Estimator e;
+  V origin = V::Zero();
   std::string name;
   double sum = 0, peak = 0, vel = 0, end = 0, att = 0;
   int count = 0;
@@ -19,7 +20,7 @@ struct Trial {
     if (!e.ready || d->time < .4)
       return;
     auto &x = e.output.x;
-    V p = Eigen::Map<V>(d->qpos) - V(0, 0, 1.25);
+    V p = Eigen::Map<V>(d->qpos) - origin;
     end = (x.p - p).norm();
     sum += end * end;
     peak = std::max(peak, end);
@@ -44,6 +45,10 @@ extern "C" int simulate(const char *file, int down, int shock) {
   }
   auto *d = mj_makeData(m);
   d->qpos[2] = 1.25;
+  if (shock == 2)
+    d->qpos[1] = 28.5;
+  int contacts = 0;
+  double peak_accel = 0;
   mj_forward(m, d);
   drone::CameraRenderer render;
   int fail = 0;
@@ -69,6 +74,7 @@ extern "C" int simulate(const char *file, int down, int shock) {
         continue;
       Trial a;
       a.name = name;
+      a.origin = Eigen::Map<V>(d->qpos);
       a.e.cfg.jump = name != "no_jump";
       for (int i = 0; i < 3; i++)
         pose(a.e.cam[i], rig.CameraExtrinsic(d, i));
@@ -88,11 +94,22 @@ extern "C" int simulate(const char *file, int down, int shock) {
       force[1] = u > 0 ? .8 * std::sin(4 * u) : 0;
       force[2] = 9.81 + (u > 0 ? .55 * std::sin(5 * u) : 0);
       force[5] = u > 0 ? .004 * std::sin(4 * u) : 0;
-      if (shock && step == 706)
+      if (shock == 2) {
+        force[0] = 0;
+        force[1] = u > 0 && u < .5 ? 5. : 0;
+        force[2] = 9.81;
+        force[5] = 0;
+      }
+      if (shock == 1 && step == 706)
         force[0] -= 400;
       mj_forward(m, d);
+      if (d->ncon)
+        contacts++;
+      peak_accel = std::max(peak_accel, sensor("accel").cwiseAbs().maxCoeff());
       V g = sensor("gyro"),
         a = sensor("accel").cwiseMax(-156.96).cwiseMin(156.96);
+      if (shock == 3 && step == 706)
+        a.x() = 156.96;
       bool take = images.Due(time, 30), depth = tof.Due(time, 15);
       drone::TofFrame tf;
       if (depth)
@@ -137,17 +154,23 @@ extern "C" int simulate(const char *file, int down, int shock) {
       }
       mj_step(m, d);
     }
+    if (shock == 2) {
+      printf("wall contact steps=%d peak=%.2f m/s^2\n", contacts, peak_accel);
+      if (!contacts)
+        fail = 1;
+    }
     for (auto &test : trials) {
       auto &e = test.e;
       auto &s = e.stats;
       double rms = sqrt(test.sum / test.count);
       printf("%s shock=%d %-8s N=%d pos_rmse=%.5f peak=%.5f end=%.5f "
              "vel_rmse=%.5f rot_deg=%.4f stereo=%d mono=%d right=%d planes=%d "
-             "clips=%d events=%d %s\n",
+             "clips=%d events=%d confirmed=%d rejected=%d score=%.2f %s\n",
              down ? "down" : "front", shock, test.name.c_str(), test.count, rms,
              test.peak, test.end, sqrt(test.vel / test.count),
              sqrt(test.att / test.count) * 57.29578, s.stereo, s.mono, s.right,
-             s.planes, s.clips, s.events, e.health().c_str());
+             s.planes, s.clips, s.events, s.confirmed, s.rejected, s.score,
+             e.health().c_str());
       if (test.count < 70 || !e.scale || !s.stereo || !s.mono || !s.planes ||
           (shock && !s.clips) || (shock && test.name == "full" && !s.events))
         fail = 1;

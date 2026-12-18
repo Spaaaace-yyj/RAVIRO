@@ -1,5 +1,9 @@
 name: Humble and MuJoCo
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    paths-ignore: ['**.md']
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -37,6 +41,11 @@ jobs:
       - name: Build simulator ROS bridge
         run: |
           source /opt/ros/humble/setup.bash
+          # Generate only the eight original PX4 interfaces used by this pinned bridge.
+          (cd src/simulator/src/px4_msgs
+           mv msg all_messages
+           mkdir msg
+           cp all_messages/{OffboardControlMode,SensorCombined,TrajectorySetpoint,VehicleAttitude,VehicleCommand,VehicleCommandAck,VehicleLocalPosition,VehicleStatus}.msg msg/)
           unset MAKEFLAGS
           export CMAKE_BUILD_PARALLEL_LEVEL=4
           colcon build --packages-up-to drone_sim --cmake-args -DCMAKE_BUILD_TYPE=Release -DCONDA_PYTHON=/usr/bin/python3 -DBUILD_ROS_TEST_RUNNER=ON
@@ -45,15 +54,15 @@ jobs:
           source install/setup.bash
           sim=src/simulator/src/drone_sim
           for layout in front down; do
-            ros2 launch raviro raviro.launch.py &
+            setsid ros2 launch raviro raviro.launch.py &
             node=$!
             python3 src/raviro/tests/check_ros.py &
             observer=$!
-            trap 'kill -INT "$node" || true' EXIT
+            trap 'kill -TERM -- "-$node" || true' EXIT
             sleep 1
             python3 "$sim/tests/run_egl_integration.py" build/drone_sim/libros_integration_runner.so --duration 16 --sensors "$sim/config/sensors_${layout}_stereo.yaml"
             wait "$observer"
-            kill -INT "$node"
+            kill -TERM -- "-$node"
             wait "$node" || true
             trap - EXIT
           done

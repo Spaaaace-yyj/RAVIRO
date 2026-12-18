@@ -45,6 +45,10 @@ struct Clone : Pose {
 };
 struct Estimate {
   State x;
+  D jump;
+  int firstPose() const { return 24 + jump.size(); }
+  void propose();
+  void resolve(bool keep);
   // [body(21), plane normal tangent + offset(3), camera-time body poses(6
   // each)]
   M P;
@@ -60,7 +64,8 @@ struct Estimate {
 };
 struct Stats {
   int clips = 0, events = 0, planes = 0, stereo = 0, mono = 0, right = 0,
-      resets = 0, used_axes = 0;
+      confirmed = 0, rejected = 0, uncertain = 0, used_axes = 0;
+  double score = 0;
   double visual = -100, metric = -100, tof = -100, imu = -100, event = -100;
 };
 struct Estimator {
@@ -83,6 +88,7 @@ private:
   bool plane = false;
   double start = -1, last_init = -1;
   void advance(double);
+  void decide();
   void fuse(Estimate &, const std::vector<Track> &, bool);
 };
 R skew(const V &);
