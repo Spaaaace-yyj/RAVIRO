@@ -182,6 +182,7 @@ void Estimator::imu(double time, const V &g, const V &a) {
     t = time;
   }
   advance(time);
+  stats.mask = 0;
   bool clipped = false;
   for (int i = 0; i < 3; i++)
     if (std::isfinite(a[i]) && std::abs(a[i]) >= .995 * cfg.accel_limit)
@@ -194,7 +195,12 @@ void Estimator::imu(double time, const V &g, const V &a) {
     prior.propose();
     output.propose();
   }
+  // During contact even a healthy accelerometer axis can carry a short
+  // pulse. Let it reset at the next sample rather than fitting the pulse
+  // with a fictitious attitude change when gyros are unavailable.
   for (auto *s : {&prior, &output}) {
+    if (cfg.jump && time > stats.event && time - stats.event <= .012)
+      s->P.diagonal().segment<3>(9).array() += 400.;
     M H = M::Zero(6, s->P.cols());
     D z(6);
     V f = s->x.rot.transpose() * (s->x.a + 9.81 * V::UnitZ());
@@ -208,6 +214,8 @@ void Estimator::imu(double time, const V &g, const V &a) {
           stats.clips++;
         continue;
       }
+      if (s == &prior)
+        stats.mask |= 1 << i;
       if (i < 3) {
         H(k, 12 + j) = H(k, 15 + j) = 1;
         z[k] = val - s->x.w[j] - s->x.bg[j];
@@ -234,6 +242,10 @@ std::string Estimator::health() const {
     return "INITIALIZING";
   if (t - stats.visual > .6 || output.P.block<3, 3>(3, 3).trace() > 1)
     return "LOST";
+  if (stats.mask != 63 || t - *std::min_element(stats.camera_time.begin(),
+                                                stats.camera_time.end()) >
+                              .15)
+    return "DEGRADED";
   if (t - stats.visual > .12 || t - stats.metric > .3 || t - stats.imu > .05 ||
       t - stats.tof > .25 || output.jump.size() || t - stats.event < .2)
     return "DEGRADED";

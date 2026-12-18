@@ -37,6 +37,7 @@ struct Trial {
 };
 } // namespace
 extern "C" int simulate(const char *file, int down, int shock) {
+  cv::setNumThreads(1);
   char error[1024] = {};
   mjModel *m = mj_loadXML(file, nullptr, error, sizeof(error));
   if (!m) {
@@ -66,12 +67,13 @@ extern "C" int simulate(const char *file, int down, int shock) {
     }
     rig.Configure(m, d, c);
     std::vector<Trial> trials;
-    for (std::string name :
-         {"full", "no_jump", "left", "right", "mono", "tof", "imu", "launch"}) {
-      if (shock && name != "full" && name != "no_jump")
-        continue;
-      if (!shock && name == "no_jump")
-        continue;
+    std::vector<std::string> cases = {"full", "no_jump"};
+    if (!shock)
+      cases = {"full", "left", "right", "mono", "tof", "imu", "launch"};
+    if (shock == 1)
+      cases.insert(cases.end(),
+                   {"cam_gap", "imu_gap", "joint_gap", "gyro_clip", "long"});
+    for (const auto &name : cases) {
       Trial a;
       a.name = name;
       a.origin = Eigen::Map<V>(d->qpos);
@@ -123,8 +125,13 @@ extern "C" int simulate(const char *file, int down, int shock) {
         auto &e = test.e;
         bool gap = time >= 1.1 && time < 1.28;
         bool launch = test.name == "launch" && time < .9;
-        if (!(test.name == "imu" && gap))
-          e.imu(time, g, a);
+        bool blind = time >= 1.39 && time < 1.49;
+        bool dropimu =
+            (blind && (test.name == "imu_gap" || test.name == "joint_gap")) ||
+            (test.name == "long" && time > .8) || (test.name == "imu" && gap);
+        if (!dropimu)
+          e.imu(time, (test.name == "gyro_clip" && blind) ? V(35, 35, 35) : g,
+                a);
         if (depth && !(gap && test.name == "tof") && !launch) {
           auto &k = e.cam[3];
           k.fx = tf.fx;
@@ -148,7 +155,8 @@ extern "C" int simulate(const char *file, int down, int shock) {
               continue;
             imgs[i] = cv::Mat(f.height, f.width, CV_8U, f.gray.data());
           }
-          e.images(time, imgs);
+          if (!blind || (test.name != "cam_gap" && test.name != "joint_gap"))
+            e.images(time, imgs);
           test.score(d);
         }
       }
@@ -172,7 +180,12 @@ extern "C" int simulate(const char *file, int down, int shock) {
              s.planes, s.clips, s.events, s.confirmed, s.rejected, s.score,
              e.health().c_str());
       if (test.count < 70 || !e.scale || !s.stereo || !s.mono || !s.planes ||
-          (shock && !s.clips) || (shock && test.name == "full" && !s.events))
+          (shock && test.name == "full" && (!s.clips || !s.events)) ||
+          (shock == 3 && test.name == "full" && (!s.rejected || s.confirmed)) ||
+          ((shock == 1 || shock == 2) && test.name == "full" && !s.confirmed) ||
+          (test.name == "gyro_clip" &&
+           (test.peak > .15 || sqrt(test.att / test.count) > .04)) ||
+          (test.name == "left" && !s.right))
         fail = 1;
       if (test.name != "no_jump" &&
           (!(rms < (shock ? .25 : .12)) || test.end > .4))

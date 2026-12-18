@@ -66,6 +66,8 @@ struct Stats {
   int clips = 0, events = 0, planes = 0, stereo = 0, mono = 0, right = 0,
       confirmed = 0, rejected = 0, uncertain = 0, used_axes = 0;
   double score = 0;
+  std::array<double, 3> camera_time = {-100, -100, -100};
+  int mask = 0;
   double visual = -100, metric = -100, tof = -100, imu = -100, event = -100;
 };
 struct Estimator {

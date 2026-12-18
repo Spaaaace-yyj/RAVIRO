@@ -75,6 +75,8 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   std::vector<Track> done, active;
   for (int i = 0; i < 3; i++) {
     auto &f = front[i];
+    if (!frames[i].empty())
+      stats.camera_time[i] = time;
     // The right image supplies stereo residuals or independent time tracks,
     // never both.
     if (i != 1 || frames[0].empty())

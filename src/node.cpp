@@ -175,9 +175,11 @@ class Node : public rclcpp::Node {
         << " clips=" << s.clips << " jumps=" << s.events
         << " confirmed=" << s.confirmed << " rejected=" << s.rejected
         << " uncertain=" << s.uncertain << " score=" << s.score
-        << " late=" << late << " reset_id=" << resets
-        << " age_imu=" << f.t - s.imu << " age_visual=" << f.t - s.visual
-        << " age_tof=" << f.t - s.tof;
+        << " late=" << late << " reset_id=" << resets << " imu_mask=" << s.mask
+        << " age_left=" << f.t - s.camera_time[0]
+        << " age_right=" << f.t - s.camera_time[1]
+        << " age_mono=" << f.t - s.camera_time[2] << " age_imu=" << f.t - s.imu
+        << " age_visual=" << f.t - s.visual << " age_tof=" << f.t - s.tof;
     Status st;
     st.data = out.str();
     status->publish(st);
