@@ -1,0 +1,59 @@
+name: Humble and MuJoCo
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    container: ros:humble-ros-base-jammy
+    env:
+      MUJOCO_GL: egl
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      MAKEFLAGS: -j2
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/raviro
+      - uses: actions/checkout@v4
+        with:
+          repository: Spaaaace-yyj/RM_Dron_mujoco_sim
+          ref: b1201b22187ac33f42a978eaba3714e63b17e3ca
+          path: src/simulator
+      - name: Dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake libglfw3-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libeigen3-dev libopencv-dev python3-pip python3-colcon-common-extensions ros-humble-tf2-ros ros-humble-tf2-msgs ros-humble-sensor-msgs ros-humble-nav-msgs ros-humble-geometry-msgs ros-humble-rosgraph-msgs ros-humble-std-srvs ros-humble-joy
+          python3 -m pip install mujoco==3.3.7
+      - name: Compile estimator and ROS node
+        run: |
+          source /opt/ros/humble/setup.bash
+          colcon build --packages-select raviro --event-handlers console_direct+ --cmake-args -DCMAKE_BUILD_TYPE=Release -DDRONE_SIM_DIR=$PWD/src/simulator/src/drone_sim
+      - name: Core and deterministic fault injection
+        run: ctest --test-dir build/raviro -V --output-on-failure
+      - name: Build simulator ROS bridge
+        run: |
+          source /opt/ros/humble/setup.bash
+          unset MAKEFLAGS
+          export CMAKE_BUILD_PARALLEL_LEVEL=4
+          colcon build --packages-up-to drone_sim --cmake-args -DCMAKE_BUILD_TYPE=Release -DCONDA_PYTHON=/usr/bin/python3 -DBUILD_ROS_TEST_RUNNER=ON
+      - name: Live ROS 2 transport and flight
+        run: |
+          source install/setup.bash
+          sim=src/simulator/src/drone_sim
+          for layout in front down; do
+            ros2 launch raviro raviro.launch.py &
+            node=$!
+            python3 src/raviro/tests/check_ros.py &
+            observer=$!
+            trap 'kill -INT "$node" || true' EXIT
+            sleep 1
+            python3 "$sim/tests/run_egl_integration.py" build/drone_sim/libros_integration_runner.so --duration 16 --sensors "$sim/config/sensors_${layout}_stereo.yaml"
+            wait "$observer"
+            kill -INT "$node"
+            wait "$node" || true
+            trap - EXIT
+          done

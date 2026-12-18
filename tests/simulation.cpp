@@ -1,0 +1,167 @@
+#include "camera_renderer.hpp"
+#include "raviro.hpp"
+#include "sensor_rig.hpp"
+#include <cstdio>
+#include <stdexcept>
+using namespace raviro;
+namespace {
+void pose(Camera &c, const drone::SensorPose &p) {
+  auto q = p.quaternion_xyzw;
+  c.rot = Eigen::Quaterniond(q[3], q[0], q[1], q[2]).toRotationMatrix();
+  c.p = Eigen::Map<const V>(p.position.data());
+}
+struct Trial {
+  Estimator e;
+  std::string name;
+  double sum = 0, peak = 0, vel = 0, end = 0, att = 0;
+  int count = 0;
+  void score(mjData *d) {
+    if (!e.ready || d->time < .4)
+      return;
+    auto &x = e.output.x;
+    V p = Eigen::Map<V>(d->qpos) - V(0, 0, 1.25);
+    end = (x.p - p).norm();
+    sum += end * end;
+    peak = std::max(peak, end);
+    count++;
+    vel += (x.v - Eigen::Map<V>(d->qvel)).squaredNorm();
+    auto q = d->qpos + 3;
+    double a = Eigen::Quaterniond(q[0], q[1], q[2], q[3])
+                   .angularDistance(Eigen::Quaterniond(x.rot));
+    att += a * a;
+    if (!e.output.P.allFinite() || e.output.P.diagonal().minCoeff() < -1e-7 ||
+        !std::isfinite(end))
+      throw std::runtime_error("numerical failure");
+  }
+};
+} // namespace
+extern "C" int simulate(const char *file, int down, int shock) {
+  char error[1024] = {};
+  mjModel *m = mj_loadXML(file, nullptr, error, sizeof(error));
+  if (!m) {
+    fprintf(stderr, "%s\n", error);
+    return 1;
+  }
+  auto *d = mj_makeData(m);
+  d->qpos[2] = 1.25;
+  mj_forward(m, d);
+  drone::CameraRenderer render;
+  int fail = 0;
+  try {
+    auto c = drone::RigConfig::Default();
+    drone::SensorRig rig;
+    if (down) {
+      auto f = c.cameras[0].pose;
+      for (int i : {0, 1}) {
+        c.cameras[i].pose = c.tof_pose;
+        c.cameras[i].pose.position = {0, i == 0 ? .03 : -.03, -.045};
+      }
+      c.cameras[2].pose = f;
+      c.cameras[2].pose.position = {.1, 0, 0};
+    }
+    rig.Configure(m, d, c);
+    std::vector<Trial> trials;
+    for (std::string name :
+         {"full", "no_jump", "left", "right", "mono", "tof", "imu", "launch"}) {
+      if (shock && name != "full" && name != "no_jump")
+        continue;
+      if (!shock && name == "no_jump")
+        continue;
+      Trial a;
+      a.name = name;
+      a.e.cfg.jump = name != "no_jump";
+      for (int i = 0; i < 3; i++)
+        pose(a.e.cam[i], rig.CameraExtrinsic(d, i));
+      pose(a.e.cam[3], c.tof_pose);
+      trials.push_back(a);
+    }
+    drone::SampleClock images, tof;
+    auto sensor = [&](const char *name) {
+      return Eigen::Map<V>(d->sensordata +
+                           m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, name)]);
+    };
+    for (int step = 0; step <= 1500; step++) {
+      double time = d->time;
+      auto *force = d->xfrc_applied + 6 * rig.BaseBody();
+      double u = time - .4;
+      force[0] = u > 0 ? 1.4 * std::sin(3 * u) : 0;
+      force[1] = u > 0 ? .8 * std::sin(4 * u) : 0;
+      force[2] = 9.81 + (u > 0 ? .55 * std::sin(5 * u) : 0);
+      force[5] = u > 0 ? .004 * std::sin(4 * u) : 0;
+      if (shock && step == 706)
+        force[0] -= 400;
+      mj_forward(m, d);
+      V g = sensor("gyro"),
+        a = sensor("accel").cwiseMax(-156.96).cwiseMin(156.96);
+      bool take = images.Due(time, 30), depth = tof.Due(time, 15);
+      drone::TofFrame tf;
+      if (depth)
+        tf = rig.SampleTof(m, d);
+      drone::CameraFrame frames[3];
+      if (take)
+        for (int i = 0; i < 3; i++)
+          if (!render.Render(m, d, 320, 240, frames[i], rig.CameraId(i)))
+            throw std::runtime_error("render");
+      for (auto &test : trials) {
+        auto &e = test.e;
+        bool gap = time >= 1.1 && time < 1.28;
+        bool launch = test.name == "launch" && time < .9;
+        if (!(test.name == "imu" && gap))
+          e.imu(time, g, a);
+        if (depth && !(gap && test.name == "tof") && !launch) {
+          auto &k = e.cam[3];
+          k.fx = tf.fx;
+          k.fy = tf.fy;
+          k.cx = tf.cx;
+          k.cy = tf.cy;
+          e.range(time, cv::Mat(8, 8, CV_32FC1, tf.ranges.data()));
+        }
+        if (take) {
+          std::array<cv::Mat, 3> imgs;
+          for (int i = 0; i < 3; i++) {
+            auto &f = frames[i];
+            auto &k = e.cam[i];
+            k.fx = f.fx;
+            k.fy = f.fy;
+            k.cx = f.cx;
+            k.cy = f.cy;
+            if ((launch && (down ? i < 2 : i == 2)) ||
+                (gap && test.name == std::array<std::string, 3>{"left", "right",
+                                                                "mono"}[i]))
+              continue;
+            imgs[i] = cv::Mat(f.height, f.width, CV_8U, f.gray.data());
+          }
+          e.images(time, imgs);
+          test.score(d);
+        }
+      }
+      mj_step(m, d);
+    }
+    for (auto &test : trials) {
+      auto &e = test.e;
+      auto &s = e.stats;
+      double rms = sqrt(test.sum / test.count);
+      printf("%s shock=%d %-8s N=%d pos_rmse=%.5f peak=%.5f end=%.5f "
+             "vel_rmse=%.5f rot_deg=%.4f stereo=%d mono=%d right=%d planes=%d "
+             "clips=%d events=%d %s\n",
+             down ? "down" : "front", shock, test.name.c_str(), test.count, rms,
+             test.peak, test.end, sqrt(test.vel / test.count),
+             sqrt(test.att / test.count) * 57.29578, s.stereo, s.mono, s.right,
+             s.planes, s.clips, s.events, e.health().c_str());
+      if (test.count < 70 || !e.scale || !s.stereo || !s.mono || !s.planes ||
+          (shock && !s.clips) || (shock && test.name == "full" && !s.events))
+        fail = 1;
+      if (test.name != "no_jump" &&
+          (!(rms < (shock ? .25 : .12)) || test.end > .4))
+        fail = 1;
+    }
+    fflush(stdout);
+  } catch (const std::exception &ex) {
+    fprintf(stderr, "%s\n", ex.what());
+    fail = 1;
+  }
+  render.Release();
+  mj_deleteData(d);
+  mj_deleteModel(m);
+  return fail;
+}

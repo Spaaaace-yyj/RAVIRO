@@ -1,0 +1,13 @@
+raviro:
+  ros__parameters:
+    use_sim_time: true
+    publish_tf: true
+    reorder_ms: 40
+    features: 70
+    window: 8
+    pixel_sigma: 0.65
+    jerk: 10.0
+    angular: 3.0
+    accel_limit: 156.96
+    gyro_limit: 34.9
+    jump: true

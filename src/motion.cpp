@@ -1,0 +1,242 @@
+#include "raviro.hpp"
+#include <stdexcept>
+namespace raviro {
+R skew(const V &v) {
+  R m;
+  m << 0, -v.z(), v.y(), v.z(), 0, -v.x(), -v.y(), v.x(), 0;
+  return m;
+}
+R expSO3(const V &v) {
+  double a = v.norm();
+  if (a < 1e-10)
+    return R::Identity() + skew(v);
+  return Eigen::AngleAxisd(a, v / a).toRotationMatrix();
+}
+R jr(const V &v) {
+  double a = v.norm();
+  R s = skew(v);
+  if (a < 1e-4)
+    return R::Identity() - .5 * s + s * s / 6.;
+  return R::Identity() - (1 - std::cos(a)) / (a * a) * s +
+         (a - std::sin(a)) / (a * a * a) * s * s;
+}
+static M tangent(const V &n) {
+  M b(3, 2);
+  b.col(0) = n.unitOrthogonal();
+  b.col(1) = n.cross(V(b.col(0)));
+  return b;
+}
+Estimate::Estimate() {
+  D s(24);
+  s << .008, .008, .001, .001, .001, .001, .025, .025, .025, 1, 1, 1, .1, .1,
+      .1, .003, .003, .003, .04, .04, .04, 1, 1, 1;
+  P = s.array().square().matrix().asDiagonal();
+}
+void Estimate::propagate(double h, const Config &c) {
+  const R I = R::Identity();
+  V phi = x.w * h;
+  R U = expSO3(phi);
+  M F = M::Identity(21, 21), Q = M::Zero(21, 21);
+  F.block<3, 3>(0, 0) = U.transpose();
+  F.block<3, 3>(0, 12) = h * jr(phi);
+  F.block<3, 3>(3, 6) = h * I;
+  F.block<3, 3>(3, 9) = .5 * h * h * I;
+  F.block<3, 3>(6, 9) = h * I;
+  R q;
+  q << pow(h, 5) / 20, pow(h, 4) / 8, pow(h, 3) / 6, pow(h, 4) / 8,
+      pow(h, 3) / 3, h * h / 2, pow(h, 3) / 6, h * h / 2, h;
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++)
+      Q.block<3, 3>(3 + 3 * i, 3 + 3 * j) = c.jerk * c.jerk * q(i, j) * I;
+  // Gauss-Legendre quadrature for frozen non-zero angular rate.
+  for (double u : {.5 - std::sqrt(1. / 12), .5 + std::sqrt(1. / 12)}) {
+    R A = h * u * jr(u * phi);
+    double w = h * .5 * c.angular * c.angular;
+    Q.block<3, 3>(0, 0) += w * A * A.transpose();
+    Q.block<3, 3>(0, 12) += w * A;
+    Q.block<3, 3>(12, 0) += w * A.transpose();
+    Q.block<3, 3>(12, 12) += w * I;
+  }
+  Q.block<3, 3>(15, 15) = 1e-8 * h * I;
+  Q.block<3, 3>(18, 18) = 1e-5 * h * I;
+  P.topRows(21) = (F * P.topRows(21)).eval();
+  P.leftCols(21) = (P.leftCols(21) * F.transpose()).eval();
+  P.topLeftCorner(21, 21) += Q;
+  x.p += h * x.v + .5 * h * h * x.a;
+  x.v += h * x.a;
+  x.rot *= U;
+}
+void Estimate::correct(const D &dx) {
+  auto rotate = [&](Pose &p, int k) {
+    V u = dx.segment<3>(k);
+    p.rot *= expSO3(u);
+    p.p += dx.segment<3>(k + 3);
+    if (u.squaredNorm() > 1e-20) {
+      R J = jr(u);
+      P.middleRows(k, 3) = (J * P.middleRows(k, 3)).eval();
+      P.middleCols(k, 3) = (P.middleCols(k, 3) * J.transpose()).eval();
+    }
+  };
+  rotate(x, 0);
+  x.v += dx.segment<3>(6);
+  x.a += dx.segment<3>(9);
+  x.w += dx.segment<3>(12);
+  x.bg += dx.segment<3>(15);
+  x.ba += dx.segment<3>(18);
+  if (dx.segment<2>(21).squaredNorm() > 1e-20) {
+    M B = tangent(n);
+    V raw = n + B * dx.segment<2>(21);
+    n = raw.normalized();
+    M J = tangent(n).transpose() * B / raw.norm();
+    P.middleRows(21, 2) = (J * P.middleRows(21, 2)).eval();
+    P.middleCols(21, 2) = (P.middleCols(21, 2) * J.transpose()).eval();
+  }
+  d += dx[23];
+  int k = 24;
+  for (auto &pose : poses) {
+    rotate(pose, k);
+    k += 6;
+  }
+}
+void Estimate::update(const M &H, const D &innovation, double sigma) {
+  if (!H.rows())
+    return;
+  M C = P * H.transpose(), S = H * C;
+  S.diagonal().array() += sigma * sigma;
+  Eigen::LDLT<M> solver(S);
+  if (!solver.isPositive())
+    return;
+  M KT = solver.solve(C.transpose());
+  D dx = KT.transpose() * innovation;
+  if (!dx.allFinite())
+    return;
+  P.noalias() -= C * KT;
+  P = ((P + P.transpose()) * .5).eval();
+  correct(dx);
+}
+void Estimate::clone(double time) {
+  Clone c;
+  c.t = time;
+  c.rot = x.rot;
+  c.p = x.p;
+  poses.push_back(c);
+  int k = P.rows();
+  P.conservativeResize(k + 6, k + 6);
+  P.bottomLeftCorner(6, k) = P.topLeftCorner(6, k);
+  P.rightCols(6) = P.leftCols(6);
+}
+void Estimate::pop() {
+  poses.pop_front();
+  int m = P.rows() - 30;
+  P.middleRows(24, m) = P.bottomRows(m).eval();
+  P.middleCols(24, m) = P.rightCols(m).eval();
+  P.conservativeResize(24 + m, 24 + m);
+}
+Estimator::Estimator(Config c) : cfg(c) {
+  if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
+        cfg.angular > 0 && cfg.pixel_sigma > 0 && cfg.window >= 3 &&
+        cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500))
+    throw std::invalid_argument("invalid estimator configuration");
+}
+void Estimator::advance(double stamp) {
+  if (t < 0)
+    t = stamp;
+  if (stamp < t || stamp - t > 1.)
+    throw std::invalid_argument("unordered timestamp or >1s sensor gap");
+  double dt = stamp - t;
+  while (dt > 1e-10) {
+    double h = std::min(dt, .005);
+    prior.propagate(h, cfg);
+    output.propagate(h, cfg);
+    dt -= h;
+  }
+  t = stamp;
+}
+void Estimator::imu(double time, const V &g, const V &a) {
+  if (!ready) {
+    if (!a.allFinite() || !g.allFinite() || g.norm() > .08 ||
+        std::abs(a.norm() - 9.81) > .22 || time - last_init > .05 ||
+        (init && (a - ga / init).norm() > .25)) {
+      init = 0;
+      ga.setZero();
+      gw.setZero();
+      start = time;
+    }
+    last_init = time;
+    if (!a.allFinite() || !g.allFinite() || g.norm() > .08 ||
+        std::abs(a.norm() - 9.81) > .22)
+      return;
+    ga += a;
+    gw += g;
+    init++;
+    if (init < 20 || time - start < .15)
+      return;
+    prior.x.rot =
+        Eigen::Quaterniond::FromTwoVectors(ga, V::UnitZ()).toRotationMatrix();
+    prior.x.bg = gw / init;
+    output = prior;
+    ready = true;
+    t = time;
+  }
+  advance(time);
+  bool clipped = false;
+  for (int i = 0; i < 3; i++)
+    if (std::isfinite(a[i]) && std::abs(a[i]) >= .995 * cfg.accel_limit)
+      clipped = true;
+  // Marginalize a finite Gaussian jump at fixed pose. Gyro clipping alone
+  // cannot propose a collision.
+  if (cfg.jump && clipped && time - stats.event > .06) {
+    stats.events++;
+    stats.event = time;
+    for (auto *s : {&prior, &output}) {
+      s->P.diagonal().segment<3>(6).array() += 4;
+      s->P.diagonal().segment<3>(9).array() += 100;
+      s->P.diagonal().segment<3>(12).array() += 9;
+    }
+  }
+  for (auto *s : {&prior, &output}) {
+    M H = M::Zero(6, s->P.cols());
+    D z(6);
+    V f = s->x.rot.transpose() * (s->x.a + 9.81 * V::UnitZ());
+    int k = 0;
+    for (int i = 0; i < 6; i++) {
+      int j = i % 3;
+      double val = i < 3 ? g[j] : a[j];
+      if (!std::isfinite(val) ||
+          std::abs(val) >= .995 * (i < 3 ? cfg.gyro_limit : cfg.accel_limit)) {
+        if (s == &prior)
+          stats.clips++;
+        continue;
+      }
+      if (i < 3) {
+        H(k, 12 + j) = H(k, 15 + j) = 1;
+        z[k] = val - s->x.w[j] - s->x.bg[j];
+      } else {
+        H.block<1, 3>(k, 0) = skew(f).row(j);
+        H.block<1, 3>(k, 9) = s->x.rot.col(j).transpose();
+        H(k, 18 + j) = 1;
+        z[k] = val - f[j] - s->x.ba[j];
+      }
+      double sigma = i < 3 ? .008 : .12;
+      H.row(k) /= sigma;
+      z[k++] /= sigma;
+    }
+    if (s == &prior) {
+      stats.used_axes += k;
+      if (k)
+        stats.imu = time;
+    }
+    s->update(H.topRows(k), z.head(k), 1);
+  }
+}
+std::string Estimator::health() const {
+  if (!ready || !scale)
+    return "INITIALIZING";
+  if (t - stats.visual > .6 || output.P.block<3, 3>(3, 3).trace() > 1)
+    return "LOST";
+  if (t - stats.visual > .12 || t - stats.metric > .3 || t - stats.imu > .05 ||
+      t - stats.tof > .25 || t - stats.event < .2)
+    return "DEGRADED";
+  return "TRACKING";
+}
+} // namespace raviro
