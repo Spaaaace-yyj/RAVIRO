@@ -77,3 +77,89 @@ $$L=\tfrac12(m^TS^{-1}m+\log|S|-\log|Q|).$$
 ## 输出与限制
 
 [node.cpp](src/node.cpp) 从静态外参得到 B 到 D 的杠杆臂 $t_{BD}$，输出 $p_D=p+Rt_{BD}$ 和 $v_D=v+R(\omega\times t_{BD})$，再把 twist 旋到 D。协方差用同一变换的雅可比映射。协方差尚未通过 NEES 校准，健康状态来自观测年龄、有效轴和位置方差阈值。窗口内关联一旦全部丢失，后续重新出现特征不保证回到原始轨迹。现阶段不具备飞控安全认证或任意故障下的可观测性保证。
+
+
+## 后续设计：自主恢复与飞行安全（Deferred / 未实现）
+
+> 2026-12-19 设计记录。先冻结本方案，开展当前版本的实物传感器、标定、时序和离线/旁路定位测试，待取得数据后再决定实现参数与顺序。本节是待实现的设计，不代表当前版本具备自动重初始化、可靠飞控输出隔离或安全降落能力。当前静止初始化、已有健康状态及时间异常 reset_id 机制保持不变。
+
+### 背景与设计目标
+
+2026-12-19 的 MuJoCo 拉拽测试录包约 120 s。第一次异常（录包相对时间约 36.7 s）同时出现加速度计与陀螺仪量程削顶，视觉地图点丢失，冲击候选未获得充分证据；约 46 s 人工重启。第二次异常（约 105–111 s）没有削顶，但视觉约束丢失且 late 累计计数快速增长，随后估计姿态与重力方向明显不一致，里程计速度和位置严重发散。该包只包含 IMU、状态、里程计等，没有原始视觉/ToF 和真值，无法确认因果顺序或计算绝对误差。现有冲击候选只由加速度计削顶触发，成熟路标丢失后无描述子重定位。
+
+优先级：P0 隔离不可信估计、防止错误定位进入控制器；P1 在观测重新可用时自主恢复或重新初始化；P2 恢复可信的局部运动估计；P3 抗冲击与部分传感器失效；P4 尽可能维持原局部坐标系与精度；P5 由外部全局定位恢复导航。允许失去全局坐标连续性，但不得把失效预测或伪造的零速度当作可靠定位。没有足够观测时不能保证悬停，也不能保证重初始化成功或安全降落。
+
+### 多级恢复和健康监测
+
+1. **软恢复**：独立剔除失效测量轴和低质量几何；对健康传感器保持融合。采用有界的短时预测及自适应过程噪声。
+2. **局部重定位**：利用仍可靠的历史关键帧/成熟路标、描述子匹配、几何验证，尝试恢复原坐标系；相关性未知时保守融合，避免重复计数。此功能不同于当前持续跟踪的成熟路标。
+3. **完全重初始化**：严重发散且原状态无法可信恢复时，隔离旧输出，清除不可信的运动状态、轨迹/路标、平面、冲击候选及相关先验；保留经验证的固定标定和配置，按新观测建立局部坐标系。不可把进程重启等同于安全的空中初始化。
+
+拟引入独立的 EstimatorHealthMonitor，综合有限性/协方差合理性、物理可行的速度与变化率、视觉创新和几何可观测性、IMU 重力一致性、各传感器最后有效融合年龄、队列/时间戳延迟、跨传感器一致性。协方差单独不能证明状态正确；运动检测不可仅使用加速度模长接近 g 判断静止。阈值、滞回、持续时间和恢复判据待实测标定，不预设为已验证参数。NaN/Inf 等明确错误立即隔离；短暂退化可以限时预测但必须标注不可信；持久不可观测或严重不一致则进入恢复。监测需有独立墙钟超时，不能只在传感器消息到达时更新。
+
+建议状态流程（不是当前枚举）：
+
+```mermaid
+stateDiagram-v2
+    [*] --> INITIALIZING
+    INITIALIZING --> VALIDATING: initialization succeeds
+    VALIDATING --> TRACKING: health checks pass
+    TRACKING --> DEGRADED: partial observations lost
+    DEGRADED --> TRACKING: observations recover
+    DEGRADED --> COASTING: geometry lost
+    COASTING --> RECOVERY: bounded prediction expires
+    TRACKING --> RECOVERY: severe inconsistency
+    DEGRADED --> RECOVERY: severe inconsistency
+    RECOVERY --> VALIDATING: local relocalization succeeds
+    RECOVERY --> RESETTING: failed or state unusable
+    RESETTING --> REINITIALIZING
+    REINITIALIZING --> VALIDATING: new local estimate
+    VALIDATING --> RECOVERY: validation fails
+    REINITIALIZING --> LOST: timeout / unobservable
+    LOST --> REINITIALIZING: usable observations return
+```
+
+进入 RECOVERY/RESETTING/REINITIALIZING/VALIDATING 或 LOST 时默认关闭控制级定位输出，直到相应位姿、速度、尺度和观测可靠性通过独立验证；诊断数据仍可带时间戳和无效标志发布。初始化不可强制零速度：新坐标的原点可以为零，但空中速度只有在可观测且通过验证时才有效，姿态需重新建立可信重力对齐，局部 yaw 可选择参考方向。不得通过填零或低协方差掩盖未知状态。重试应有节流、超时和异常锁存，避免频繁重启；恢复失败时保持无效并通知外部安全管理模块。
+
+### 局部坐标系与外部全局定位
+
+RAVIRO 负责局部运动估计，外部标志点定位（如 AprilTag 或已知场地特征）负责 map 对当前 odom 的关系，控制器负责安全策略。遵循 [ROS REP-105](https://github.com/ros-infrastructure/rep/blob/master/rep-0105.rst)：同一 odom epoch 内保持局部连续，map 可经全局观测校正。完全重初始化建立新 epoch（例如 odom_0 -> odom_1），而不是在相同 frame_id 下静默归零。可用会话 ID + 重置计数生成唯一 frame_id；TF 中同一机体系不得同时存在相互冲突的父节点，桥接层切换/清除历史缓存的具体接口待定义。缺乏可信变换时不发布假定的新旧坐标关系，不沿用旧 map 对齐；全局导航暂停，但通过验证的新局部定位不依赖全局标志点。从原坐标系重定位成功则无需新 epoch，若存在位姿/速度不连续仍应显式报告重置。
+
+约定 T^A_B 将 B 坐标变换到 A。新 epoch O1 中，在同一时刻 t 取得外部经验证的 map 位姿与 RAVIRO 局部位姿：
+
+$$
+{}^M T_{O_1}(t) = {}^M T_D(t)\left({}^{O_1}T_D(t)\right)^{-1}.
+$$
+
+时间对齐、外参和全局观测质量必须验证；更新后丢弃旧轨迹，重新计算新坐标系中的控制目标并重新规划。全局对齐不可用时 global_alignment_required=true，不把局部原点解释为全局位置。
+
+### 拟议 ROS 2 接口（未实现）
+
+| Topic | 类型 | 语义 |
+|---|---|---|
+| /raviro/odometry | nav_msgs/Odometry | 保留诊断/兼容输出；允许配置预测，但预测不得被当作有效定位 |
+| /raviro/odometry_valid | nav_msgs/Odometry | 只提供经验证且处于当前 epoch 的定位；无效时停止，接收端必须另行监测超时 |
+| /raviro/estimator_status | EstimatorStatus | 有时间戳、会话、epoch、细分有效性、故障原因的结构化状态 |
+| /raviro/reset_event | OdometryReset | 显式通知重置和坐标切换；考虑可靠、transient-local QoS，旧事件按 session/epoch 检查 |
+| /raviro/status | std_msgs/String | 兼容现有日志，不能作为飞控唯一安全依据 |
+
+拟议 EstimatorStatus.msg：Header，state，uint32 reset_counter，string session_id，string odom_frame_id，pose_valid、velocity_valid、attitude_valid、scale_valid、predicted、global_alignment_required，position/velocity/attitude 的不确定度，fault_flags。拟议 OdometryReset.msg：Header，session_id，reset_counter，old_frame_id、new_frame_id，reason，frame_transform_valid，old_to_new（仅在可信时提供）。具体 IDL、枚举、QoS、事件/观测切换顺序、丢消息恢复策略和坐标变换方向需在实现阶段固化；不能假设现有 ROS Odometry 能携带有效性或重置字段。
+
+### 与飞控及安全管理的边界
+
+- 在进入故障态时停止向飞控转发不可信外部定位，暂停导航和旧轨迹；外部独立 watchdog 检查有效性、消息时间戳、会话/epoch 与飞控自身估计状态。
+- 恢复后先验证新局部估计，再协调飞控估计重置和控制目标切换。不得直接复用旧坐标系的悬停设定点或控制积分项，也不得因全局对齐恢复就自动恢复旧任务。
+- PX4 v1.17 [VehicleOdometry](https://docs.px4.io/v1.17/en/msg_docs/VehicleOdometry) 有 reset_counter；桥接需验证实际 EKF2/控制器对重置、NED/FRD 坐标转换、重置计数回绕和无效/超时的处理，不能仅靠 reset_counter、quality 或协方差保证安全。参见 [PX4 失效保护](https://docs.px4.io/v1.17/en/config/safety) 与 [Land 模式](https://docs.px4.io/v1.17/en/flight_modes_mc/land)。
+- 局部位置、速度都不可用时无法保证定点悬停；仅有可信高度/姿态时按已验证的独立降级策略处理。正常 Land 模式需要有效局部位置；不能假设任何故障都允许安全降落。独立的飞控保护和人工接管须在封闭受控环境验证。RAVIRO 不负责直接发控制/解锁指令。
+
+### 延后改进与验收清单
+
+- [ ] 健康监测、即时隔离、重置与失效期间超时处理；记录逐传感器 late/drop、创新、观测时间和处理耗时。
+- [ ] 可观测的新状态初始化、稳定性验证及坐标 epoch/事件通知；验证反复撞击、长时间遮挡、观测恢复失败及进程重启。
+- [ ] 自适应过程噪声 Q_k = Q_base + lambda_k Q_dynamic，lambda_k 由逐轴饱和（包括陀螺仪）、jerk、角加速度、归一化创新等联合决定并受限；不把未削顶的剧烈运动误认为正常。饱和轴不作为精确观测。
+- [ ] 有效陀螺旋转辅助图像跟踪、描述子重匹配、局部关键帧恢复，分别验证不同相机观测和 ToF 几何退化。
+- [ ] 外部标志点重新对齐 map，旧导航轨迹清理及 PX4 安全桥接（先闭环仿真）。
+- [ ] 完整 rosbag 回放与真值对照：三路图像/CameraInfo、ToF、IMU、TF、clock、/ground_truth/odometry、/raviro/odometry、/raviro/status；统计检测/隔离延迟、错误有效输出次数、重初始化耗时、重置后误差及恢复成功率。
+- [ ] 可选短时备用估计器：评估 A7Z 资源与共同故障风险，独立健康检查及切换坐标对齐；暂不实现。
+
+**当前实物测试边界：** 此原型未具备本节所述安全保护。先在拆桨/不解锁条件下记录传感器与定位，检查实际量程、单位、方向、硬件时间戳、内外参及静态/手持轨迹，使用独立真值或标志点对照；再考虑受控环境下旁路记录（不反馈飞控）。在安全机制与闭环仿真、飞控保护通过验证之前，不使用 RAVIRO 作为唯一实机定位反馈，也不在人员附近进行自主飞行或主动撞击试验。后续测试结果应记入 TESTS.md，而非将本节的设计目标写成已通过的指标。
