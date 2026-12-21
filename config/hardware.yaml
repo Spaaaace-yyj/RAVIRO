@@ -30,7 +30,9 @@ raviro:
       source: yaml
       # Row-major 4x4 T_parent_child; translation in metres.
       # T_base_imu: maps raw IMU axes/origin into ROS base_link.
-      # T_imu_*: maps each RECTIFIED optical frame into the raw IMU frame.
+      # T_imu_*: maps each input optical frame into the raw IMU frame.
+      # With intrinsics.source=camera_info, images must already be rectified.
+      # YAML intrinsics are rectified internally and extrinsics are transformed.
       # Uncomment and REPLACE the illustrative matrices with your calibration.
       # T_base_imu: [1.0, 0.0, 0.0, 0.0,
       #              0.0, 1.0, 0.0, 0.0,
@@ -55,6 +57,24 @@ raviro:
       #              -1.0, 0.0, 0.0, 0.0,
       #               0.0, 0.0,-1.0, 0.0,
       #               0.0, 0.0, 0.0, 1.0]
+    # camera_info: use externally rectified, zero-distortion CameraInfo.
+    # yaml: load calibration of delivered pixels; internal stereoRectify/undistort.
+    # Individual sensors can override the global source. Both stereo eyes must
+    # choose the same source. YAML intrinsics require YAML extrinsics.
+    intrinsics:
+      source: camera_info
+      # left:
+      #   source: yaml
+      #   width: 640
+      #   height: 480
+      #   K: [fx, fy, cx, cy]  # doubles, pixels
+      #   D: [0.0, 0.0, 0.0, 0.0] # k1,k2,p1,p2[,k3], measured radtan
+    timing:
+      left_offset_sec: 0.0   # t_est = t_header + offset, IMU clock is reference
+      right_offset_sec: 0.0
+      mono_offset_sec: 0.0
+      tof_offset_sec: 0.0
+      stereo_tolerance_ms: 0.0  # 0 = exact timestamps, max 10, less than reorder_ms
     reorder_ms: 40
     features: 70
     window: 8

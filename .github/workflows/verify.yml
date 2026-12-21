@@ -47,6 +47,17 @@ jobs:
           grep -F 'WAIT_IMU_TF' /tmp/raviro_idle.log
           grep -F 'imu=0.0Hz(age=never' /tmp/raviro_idle.log
           grep -F '[PERF] odom=0.0Hz' /tmp/raviro_idle.log
+      - name: Real hardware YAML startup without messages
+        run: |
+          source install/setup.bash
+          export ROS_DOMAIN_ID=94
+          export RCUTILS_LOGGING_BUFFERED_STREAM=0
+          timeout --signal=INT 3s ros2 run raviro raviro_node --ros-args --params-file src/raviro/config/rm_flying_robot.yaml > /tmp/raviro_real_yaml.log 2>&1 || test "$?" = 124
+          cat /tmp/raviro_real_yaml.log
+          grep -F '[CALIB] YAML left 640x480' /tmp/raviro_real_yaml.log
+          grep -F '[CALIB] YAML mono 640x480' /tmp/raviro_real_yaml.log
+          grep -F 'tof=disabled' /tmp/raviro_real_yaml.log
+          grep -F 'WAIT_IMU' /tmp/raviro_real_yaml.log
       - name: YAML calibration and disabled sensor transport
         run: |
           source install/setup.bash

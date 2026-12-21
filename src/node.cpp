@@ -1,5 +1,6 @@
 #include "raviro.hpp"
 #include "calibration.hpp"
+#include "pinhole.hpp"
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <set>
 #include <chrono>
@@ -57,6 +58,54 @@ class Node : public rclcpp::Node {
   rclcpp::TimerBase::SharedPtr timer;
   std::map<std::string, Pose> mounts;
   std::array<Info::ConstSharedPtr, 4> info;
+  std::array<bool, 4> yaml_intrinsics{};
+  std::array<ImageCalibration, 4> image_calibration;
+  std::array<int64_t, 4> offset_ns{};
+  int64_t stereo_tolerance = 0;
+  uint64_t stereo_pairs = 0, async_pairs = 0;
+  Pose imuFromSensor(int i) const {
+    const auto &b = mounts.at(imu_frame);
+    const auto &p = mounts.at(names[i]);
+    return {b.rot.transpose() * p.rot, b.rot.transpose() * (p.p - b.p)};
+  }
+  void loadIntrinsics() {
+    std::array<PinholeCalibration, 4> raw;
+    const auto default_source = startupParam("intrinsics.source", std::string("camera_info"));
+    if (default_source != "camera_info" && default_source != "yaml")
+      throw std::invalid_argument("intrinsics.source must be camera_info or yaml");
+    for (int i = 0; i < 4; ++i) {
+      const std::string key = std::string("intrinsics.") + labels[i];
+      const auto source = startupParam(key + ".source", default_source);
+      if (source != "camera_info" && source != "yaml")
+        throw std::invalid_argument(key + ".source must be camera_info or yaml");
+      yaml_intrinsics[i] = source == "yaml";
+      if (!enabled(i) || !yaml_intrinsics[i]) continue;
+      if (extrinsic_source != "yaml")
+        throw std::invalid_argument(key + ": YAML intrinsics require YAML extrinsics");
+      int width = startupParam(key + ".width", 0);
+      int height = startupParam(key + ".height", 0);
+      auto k = startupParam(key + ".K", std::vector<double>{});
+      auto d = startupParam(key + ".D", std::vector<double>{0.,0.,0.,0.});
+      raw[i] = pinhole(width,height,k,d,i==3,key);
+      image_calibration[i] = singleCalibration(raw[i],imuFromSensor(i),i==3);
+    }
+    if (cfg.stereo_enabled()) {
+      if (yaml_intrinsics[0] != yaml_intrinsics[1])
+        throw std::invalid_argument("left and right must use the same intrinsics source");
+      if (yaml_intrinsics[0]) {
+        auto pair = stereoCalibration(raw[0],raw[1],imuFromSensor(0),imuFromSensor(1));
+        image_calibration[0] = pair[0];
+        image_calibration[1] = pair[1];
+      }
+    }
+    for (int i=0; i<4; ++i) {
+      if (!enabled(i) || !yaml_intrinsics[i]) continue;
+      const auto &m = image_calibration[i];
+      RCLCPP_INFO(get_logger(), "[CALIB] YAML %s %dx%d -> fx=%.3f fy=%.3f cx=%.3f cy=%.3f remap=%s",
+                  labels[i],m.size.width,m.size.height,m.cam.fx,m.cam.fy,
+                  m.cam.cx,m.cam.cy,m.map1.empty() ? "off" : "on");
+    }
+  }
   std::map<int64_t, Batch> queue;
   int64_t last = -1, latest = -1, clock_stamp = -1, published = -1, hold;
   int late = 0, resets = 0, overflow = 0;
@@ -195,7 +244,7 @@ class Node : public rclcpp::Node {
           continue;
         if (!mounts.count(names[i]))
           missing << labels[i] << "_extrinsic ";
-        if (!info[i])
+        if (!yaml_intrinsics[i] && !info[i])
           missing << labels[i] << "_info ";
       }
       RCLCPP_INFO(get_logger(),
@@ -300,7 +349,9 @@ class Node : public rclcpp::Node {
   }
   template <class Msg> void enqueue(std::shared_ptr<const Msg> m, int i) {
     int64_t t = rclcpp::Time(m->header.stamp).nanoseconds();
-    if (t <= last) {
+    if constexpr (!std::is_same_v<Msg, Imu>)
+      t += offset_ns.at(i);
+    if (t < 0 || t <= last) {
       late++;
       return;
     }
@@ -322,35 +373,44 @@ class Node : public rclcpp::Node {
     };
     if (m.header.frame_id != names[i])
       return invalid("unexpected frame " + m.header.frame_id);
-    if (!info[i])
-      return invalid("missing CameraInfo");
     if (!mounts.count(names[i]))
       return invalid("missing " + extrinsic_source + " extrinsics");
-    auto &ci = *info[i];
-    auto &k = ci.k;
-    if (ci.width != m.width || ci.height != m.height || !m.width || !m.height ||
-        m.is_bigendian || m.encoding != (i == 3 ? "32FC1" : "mono8") ||
+    if (!m.width || !m.height || m.is_bigendian ||
+        (i == 3 ? m.encoding != "32FC1" :
+                  (m.encoding != "mono8" && m.encoding != "8UC1")) ||
         m.step < size_t(m.width) * (i == 3 ? 4 : 1) ||
-        m.data.size() != size_t(m.step) * m.height || !(k[0] > 0 && k[4] > 0) ||
-        !std::isfinite(k[0] + k[4] + k[2] + k[5]) ||
-        std::any_of(ci.d.begin(), ci.d.end(), [](double d) { return d != 0; }))
-      return invalid("invalid image/CameraInfo dimensions, encoding, "
-                     "intrinsics or distortion");
+        m.data.size() != size_t(m.step) * m.height)
+      return invalid("invalid image size, encoding or buffer");
     if (i == 3 && (m.width != 8 || m.height != 8))
       return invalid("ToF must be 8x8");
-    accepted(i);
+    cv::Mat input(m.height, m.width, i == 3 ? CV_32FC1 : CV_8UC1,
+                  const_cast<uint8_t *>(m.data.data()), m.step);
     auto &c = filter.cam[i];
-    const auto &b = mounts.at(imu_frame);
-    const auto &p = mounts.at(names[i]);
-    c.rot = b.rot.transpose() * p.rot;
-    c.p = b.rot.transpose() * (p.p - b.p);
-    c.fx = k[0];
-    c.fy = k[4];
-    c.cx = k[2];
-    c.cy = k[5];
-    return cv::Mat(m.height, m.width, i == 3 ? CV_32FC1 : CV_8UC1,
-                   const_cast<uint8_t *>(m.data.data()), m.step);
+    if (yaml_intrinsics[i]) {
+      const auto &cal = image_calibration[i];
+      if (input.size() != cal.size)
+        return invalid("image resolution differs from YAML calibration");
+      c = cal.cam;
+      accepted(i);
+      return cal.rectify(input);
+    }
+    if (!info[i])
+      return invalid("missing CameraInfo");
+    const auto &ci = *info[i];
+    const auto &k = ci.k;
+    if (ci.width != m.width || ci.height != m.height ||
+        !(k[0] > 0 && k[4] > 0) ||
+        !std::isfinite(k[0] + k[4] + k[2] + k[5]) ||
+        std::any_of(ci.d.begin(), ci.d.end(), [](double d) { return d != 0; }))
+      return invalid("invalid CameraInfo resolution, intrinsics or nonzero distortion");
+    const auto p = imuFromSensor(i);
+    c.rot = p.rot;
+    c.p = p.p;
+    c.fx = k[0]; c.fy = k[4]; c.cx = k[2]; c.cy = k[5];
+    accepted(i);
+    return input;
   }
+
   void process(int64_t stamp, const Batch &batch) {
     double time = stamp * 1e-9;
     if (batch.imu) {
@@ -382,7 +442,7 @@ class Node : public rclcpp::Node {
       V base = l.rot.transpose() * (r.p - l.p);
       if ((l.rot - r.rot).norm() > 1e-4 || base.x() <= 0 ||
           base.tail<2>().norm() > 1e-4 ||
-          std::abs(info[1]->p[3] + r.fx * base.x()) > .01 ||
+          (!yaml_intrinsics[1] && std::abs(info[1]->p[3] + r.fx * base.x()) > .01) ||
           frames[0].size() != frames[1].size() ||
           std::abs(l.fx - r.fx) + std::abs(l.fy - r.fy) +
                   std::abs(l.cy - r.cy) + std::abs(l.cx - r.cx) >
@@ -391,12 +451,15 @@ class Node : public rclcpp::Node {
             get_logger(), steady_clock_, 3000,
             "Stereo extrinsics/projection mismatch, ignoring right image");
         frames[1].release();
-      } else if (!logged_stereo) {
-        RCLCPP_INFO(
+      } else {
+        ++stereo_pairs;
+        if (!logged_stereo) {
+          RCLCPP_INFO(
             get_logger(),
             "[CALIB] Rectified stereo verified, baseline=%.4fm focal=%.2fpx",
             base.x(), l.fx);
-        logged_stereo = true;
+          logged_stereo = true;
+        }
       }
     }
     if (any) {
@@ -408,6 +471,22 @@ class Node : public rclcpp::Node {
     if (published < 0 || stamp - published >= 10000000 || any) {
       report(stamp);
       published = stamp;
+    }
+  }
+  void pairStereo(int64_t t, Batch &batch) {
+    if (!cfg.stereo_enabled() || !stereo_tolerance ||
+        bool(batch.image[0]) == bool(batch.image[1])) return;
+    const int other = batch.image[0] ? 1 : 0;
+    for (auto it = queue.begin(); it != queue.end() && it->first-t <= stereo_tolerance; ++it) {
+      if (!it->second.image[other]) continue;
+      // Never steal an already exact pair.
+      if (it->second.image[1-other]) break;
+      batch.image[other] = std::move(it->second.image[other]);
+      ++async_pairs;
+      if (!it->second.imu && std::none_of(it->second.image.begin(),it->second.image.end(),
+                                         [](const auto &m){return bool(m);}))
+        queue.erase(it);
+      return;
     }
   }
   void drain() {
@@ -424,6 +503,7 @@ class Node : public rclcpp::Node {
       if (last >= 0 && entry.key() - last > 1000000000LL)
         reset();
       last = entry.key();
+      pairStereo(last, entry.mapped());
       try {
         auto began = Tick::now();
         process(last, entry.mapped());
@@ -447,6 +527,7 @@ class Node : public rclcpp::Node {
             : f.t - s.event < .2 ? "RECOVERY"
                                  : "SMOOTH")
         << " scale=" << f.scale << " scale_source=" << s.scale_source
+        << " stereo_pairs=" << stereo_pairs << " async_pairs=" << async_pairs
         << " enabled_mask=" << enabled_mask() << " stereo=" << s.stereo << " mono=" << s.mono
         << " right=" << s.right << " planes=" << s.planes
         << " clips=" << s.clips << " jumps=" << s.events
@@ -584,9 +665,26 @@ public:
     } else if (imu_frame == "base_link") {
       mounts[imu_frame] = Pose{};
     }
+    loadIntrinsics();
+    for (int i=0; i<4; ++i) {
+      const auto key = std::string("timing.") + labels[i] + "_offset_sec";
+      double shift = startupParam(key,0.0);
+      if (!std::isfinite(shift) || std::abs(shift) > .5)
+        throw std::invalid_argument(key + ": expected finite offset within +/-0.5 s");
+      offset_ns[i] = std::llround(shift * 1e9);
+      if (enabled(i))
+        RCLCPP_INFO(get_logger(), "[CALIB] %s stamp offset=%+.6fs", labels[i],shift);
+    }
+    const double tolerance = startupParam("timing.stereo_tolerance_ms",0.0);
+    if (!std::isfinite(tolerance) || tolerance<0 || tolerance>10.)
+      throw std::invalid_argument("timing.stereo_tolerance_ms must be 0..10");
+    stereo_tolerance=std::llround(tolerance*1e6);
+    RCLCPP_INFO(get_logger(), "[CALIB] stereo timestamp tolerance %.3f ms", tolerance);
     log_period = std::clamp(declare_parameter("log_period_sec", 1.0), .2, 60.);
     hold = 1000000LL *
            std::clamp<int64_t>(declare_parameter("reorder_ms", 40), 1, 300);
+    if (stereo_tolerance >= hold)
+      throw std::invalid_argument("stereo tolerance must be smaller than reorder_ms");
     odom = create_publisher<Odom>("/raviro/odometry", 10);
     status = create_publisher<Status>("/raviro/status", 10);
     if (declare_parameter("publish_tf", true))
@@ -619,7 +717,8 @@ public:
             }
         });
     }
-    listen<Clock>("/clock", sensor, [this](Clock::ConstSharedPtr m) {
+    if (get_parameter("use_sim_time").as_bool())
+      listen<Clock>("/clock", sensor, [this](Clock::ConstSharedPtr m) {
       int64_t ts = rclcpp::Time(m->clock).nanoseconds();
       if (ts + 100000000 < clock_stamp)
         reset();
@@ -644,7 +743,8 @@ public:
                                             topics[i] + (i == 3 ? "/range" : "/image_raw"));
       if (!enabled(i))
         continue;
-      listen<Info>(
+      if (!yaml_intrinsics[i])
+        listen<Info>(
           info_topic, sensor,
           [this, i](Info::ConstSharedPtr m) {
             if (m->header.frame_id == names[i]) {
@@ -681,7 +781,7 @@ public:
                 int(enabled(1)), int(enabled(2)), int(enabled(3)),
                 cfg.stereo_enabled() ? "stereo+IMU" : "co-visible plane+visual+IMU");
     RCLCPP_INFO(get_logger(),
-                "[START] Waiting for enabled CameraInfo and stationary IMU%s. "
+                "[START] Waiting for sensor images, required CameraInfo and stationary IMU%s. "
                 "Output: /raviro/odometry, /raviro/status",
                 extrinsic_source == "tf" ? " and static TF" : "");
   }

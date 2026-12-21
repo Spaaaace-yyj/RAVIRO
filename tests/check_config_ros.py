@@ -33,7 +33,8 @@ def stamp(message, frame, t):
 
 
 def run_case(node, mode):
-    stereo = mode == "stereo"
+    stereo = mode.startswith("stereo")
+    yaml_intrinsics = mode == "stereo_yaml"
     enabled = ("left", "right") if stereo else ("mono", "tof")
     params = {
         "use_sim_time": False, "publish_tf": False, "publish_prediction": False,
@@ -47,6 +48,16 @@ def run_case(node, mode):
         params["topics." + label + "_info"] = "/config_test/" + label + "/info"
         params["topics." + label + ("_range" if label == "tof" else "_image")] = (
             "/config_test/" + label + "/data")
+    if yaml_intrinsics:
+        params["intrinsics.source"] = "yaml"
+        params["timing.left_offset_sec"] = .003
+        params["timing.right_offset_sec"] = .003
+        params["timing.stereo_tolerance_ms"] = 3.
+        for label in enabled:
+            key = "intrinsics." + label
+            params[key+".width"], params[key+".height"] = 320, 240
+            params[key+".K"] = [200.,200.,159.5,119.5]
+            params[key+".D"] = [0.,0.,0.,0.]
     if stereo:
         params["extrinsics.T_imu_left"] = identity
         params["extrinsics.T_imu_right"] = matrix(
@@ -64,8 +75,9 @@ def run_case(node, mode):
     imu = node.create_publisher(Imu, "/config_test/imu", qos_profile_sensor_data)
     for label in enabled:
         pubs[label] = (
-            node.create_publisher(CameraInfo, "/config_test/" + label + "/info",
-                                  qos_profile_sensor_data),
+            (None if yaml_intrinsics else
+             node.create_publisher(CameraInfo, "/config_test/" + label + "/info",
+                                   qos_profile_sensor_data)),
             node.create_publisher(Image, "/config_test/" + label + "/data",
                                   qos_profile_sensor_data))
     rng = np.random.default_rng(42)
@@ -91,7 +103,7 @@ def run_case(node, mode):
                     rclpy.spin_once(node, timeout_sec=.1)
                     if (imu.get_subscription_count() and
                             all(p.get_subscription_count() for pair in pubs.values()
-                                for p in pair)):
+                                for p in pair if p is not None)):
                         break
                     assert proc.poll() is None, "node exited during startup"
                 else:
@@ -103,6 +115,11 @@ def run_case(node, mode):
                                            f"/config_test/{label}/{topic}"))
                 assert not any(e.node_name == "raviro" for e in
                                node.get_subscriptions_info_by_topic("/tf_static"))
+                if yaml_intrinsics:
+                    for label in enabled:
+                        assert not any(e.node_name == "raviro" for e in
+                                       node.get_subscriptions_info_by_topic(
+                                           f"/config_test/{label}/info"))
                 start = time.time()
                 for i in range(75):
                     t = start + i * .033
@@ -119,12 +136,17 @@ def run_case(node, mode):
                         ci.k = [f, 0., cx, 0., f, cy, 0., 0., 1.]
                         ci.p = [f, 0., cx, -8. if label == "right" else 0.,
                                 0., f, cy, 0., 0., 0., 1., 0.]
-                        im = stamp(Image(), "test_" + label, t)
+                        image_t = t
+                        if yaml_intrinsics:
+                            # Different delivered stamps, same calibrated time base.
+                            image_t = t - .003 + (.001 if label == "right" else 0.)
+                        im = stamp(Image(), "test_" + label, image_t)
                         im.width, im.height = w, h
                         im.encoding = "32FC1" if label == "tof" else "mono8"
                         im.step = w * data[label].dtype.itemsize
                         im.data = data[label].tobytes()
-                        pubs[label][0].publish(ci)
+                        if pubs[label][0] is not None:
+                            pubs[label][0].publish(ci)
                         pubs[label][1].publish(im)
                     deadline = time.monotonic() + .035
                     while time.monotonic() < deadline:
@@ -133,6 +155,9 @@ def run_case(node, mode):
                 mask = "enabled_mask=19" if stereo else "enabled_mask=28"
                 assert any(s.startswith("TRACKING ") and expected in s and mask in s
                            for s in status), f"no healthy metric status: {status[-3:]}"
+                if yaml_intrinsics:
+                    assert any(int(s.split("async_pairs=")[1].split()[0]) > 0
+                               for s in status if "async_pairs=" in s)
                 assert len(odom) > 10, f"only {len(odom)} odometry messages"
                 assert all(math.isfinite(m.pose.pose.position.z) for m in odom)
                 print(f"YAML-only {mode}: {len(odom)} odometry messages, TRACKING")
@@ -149,7 +174,8 @@ def run_case(node, mode):
                     print(f.read())
                 for pair in pubs.values():
                     for p in pair:
-                        node.destroy_publisher(p)
+                        if p is not None:
+                            node.destroy_publisher(p)
                 node.destroy_publisher(imu)
                 for s in subscribers:
                     node.destroy_subscription(s)
@@ -162,6 +188,7 @@ if __name__ == "__main__":
     node = rclpy.create_node("raviro_config_test")
     try:
         run_case(node, "stereo")
+        run_case(node, "stereo_yaml")
         run_case(node, "plane")
     finally:
         node.destroy_node()
