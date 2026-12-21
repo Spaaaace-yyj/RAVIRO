@@ -24,6 +24,9 @@ struct Config {
          pixel_sigma = .65;
   int features = 70, window = 8, landmarks_per_camera = 8;
   bool jump = true;
+  std::array<bool, 3> camera_enabled{true, true, true};
+  bool tof_enabled = true;
+  bool stereo_enabled() const { return camera_enabled[0] && camera_enabled[1]; }
 };
 struct State : Pose {
   V v = V::Zero(), a = V::Zero(), w = V::Zero(), bg = V::Zero(), ba = V::Zero();
@@ -96,7 +99,7 @@ struct Stats {
   double plane_metric = -100, plane_since = -100;
   std::string tof_result = "waiting", visual_result = "waiting";
   std::array<double, 3> camera_time = {-100, -100, -100};
-  int mask = 0;
+  int mask = 0, scale_source = 0; // 0=none, 1=stereo, 2=plane+vision
   double visual = -100, metric = -100, tof = -100, imu = -100, event = -100;
 };
 struct Estimator {
@@ -115,7 +118,8 @@ struct Estimator {
 private:
   std::array<Frontend, 3> front;
   V ga = V::Zero(), gw = V::Zero();
-  int init = 0, bad_planes = 0;
+  int init = 0, bad_planes = 0, plane_init_frames = 0;
+  double last_plane_init = -100;
   bool plane = false;
   double start = -1, last_init = -1;
   void advance(double);

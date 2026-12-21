@@ -1,6 +1,11 @@
 raviro:
   ros__parameters:
     use_sim_time: true
+    extrinsics.source: tf
+    enable.left: true
+    enable.right: true
+    enable.mono: true
+    enable.tof: true
     publish_tf: true
     reorder_ms: 40
     features: 70

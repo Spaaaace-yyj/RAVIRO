@@ -1,4 +1,5 @@
 #include "raviro.hpp"
+#include <algorithm>
 #include <stdexcept>
 namespace raviro {
 R skew(const V &v) {
@@ -178,6 +179,14 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20))
     throw std::invalid_argument("invalid estimator configuration");
+  if (std::none_of(cfg.camera_enabled.begin(), cfg.camera_enabled.end(),
+                   [](bool enabled) { return enabled; }))
+    throw std::invalid_argument("at least one camera must be enabled");
+  if (!cfg.stereo_enabled() && !cfg.tof_enabled)
+    throw std::invalid_argument(
+        "metric initialization requires stereo or a co-visible camera and ToF");
+  if (!cfg.tof_enabled)
+    stats.tof_result = "disabled";
 }
 void Estimator::advance(double stamp) {
   if (t < 0)
@@ -289,12 +298,13 @@ std::string Estimator::health() const {
       return "COASTING";
     return "LOST";
   }
-  if (stats.mask != 63 || t - *std::min_element(stats.camera_time.begin(),
-                                                stats.camera_time.end()) >
-                              .15)
-    return "DEGRADED";
-  if (t - stats.visual > .12 || t - stats.metric > .3 || t - stats.imu > .05 ||
-      t - stats.tof > .25 || output.jump.size() || t - stats.event < .2)
+  for (int i = 0; i < 3; ++i)
+    if (cfg.camera_enabled[i] && t - stats.camera_time[i] > .15)
+      return "DEGRADED";
+  double metric = cfg.stereo_enabled() ? stats.metric : stats.plane_metric;
+  if (stats.mask != 63 || t - stats.visual > .12 || t - metric > .3 ||
+      t - stats.imu > .05 || (cfg.tof_enabled && t - stats.tof > .25) ||
+      output.jump.size() || t - stats.event < .2)
     return "DEGRADED";
   return "TRACKING";
 }

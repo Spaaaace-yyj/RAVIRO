@@ -1,4 +1,7 @@
 #include "raviro.hpp"
+#include "calibration.hpp"
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
+#include <set>
 #include <chrono>
 #include <iomanip>
 #include <map>
@@ -27,6 +30,25 @@ struct Batch {
 };
 class Node : public rclcpp::Node {
   Config cfg;
+  std::string extrinsic_source = "tf", imu_frame = "imu_link";
+  bool enabled(int i) const {
+    return i == 4 || (i == 3 ? cfg.tof_enabled : cfg.camera_enabled[i]);
+  }
+  int enabled_mask() const {
+    int mask = 0;
+    for (int i = 0; i < 5; ++i)
+      if (enabled(i))
+        mask |= 1 << i;
+    return mask;
+  }
+  template <class T> T startupParam(const std::string &name, const T &value) {
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.read_only = true;
+    return declare_parameter<T>(name, value, descriptor);
+  }
+  Pose readMatrix(const std::string &name) {
+    return poseFromMatrix(startupParam(name, std::vector<double>{}), name);
+  }
   Estimator filter;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subs;
   rclcpp::Publisher<Odom>::SharedPtr odom;
@@ -90,14 +112,14 @@ class Node : public rclcpp::Node {
     return ss.str();
   }
   std::string waiting() const {
-    if (!mounts.count("imu_link"))
-      return "WAIT_IMU_TF";
+    if (!mounts.count(imu_frame))
+      return extrinsic_source == "tf" ? "WAIT_IMU_TF" : "WAIT_IMU_EXTRINSICS";
     if (!input[4].received)
       return "WAIT_IMU";
     if (!filter.ready)
       return "WAIT_STATIONARY_IMU";
     if (!filter.scale)
-      return "WAIT_STEREO_SCALE";
+      return cfg.stereo_enabled() ? "WAIT_STEREO_SCALE" : "WAIT_PLANE_VISUAL_SCALE";
     return "";
   }
   void transitions() {
@@ -119,13 +141,14 @@ class Node : public rclcpp::Node {
       logged_ready = true;
       RCLCPP_INFO(get_logger(),
                   "[INIT] Stationary IMU initialized (%d samples); waiting for "
-                  "stereo scale",
-                  s.init_samples);
+                  "%s scale",
+                  s.init_samples, cfg.stereo_enabled() ? "stereo" : "plane+visual");
     }
     if (filter.scale && !logged_scale) {
       logged_scale = true;
-      RCLCPP_INFO(get_logger(), "[INIT] Metric stereo scale established, "
-                                "continuous odometry enabled");
+      RCLCPP_INFO(get_logger(), "[INIT] Metric %s scale established, "
+                                "continuous odometry enabled",
+                  s.scale_source == 1 ? "stereo" : "plane+visual");
     }
     if (filter.ready && s.mask != previous_mask) {
       // Saturation can chatter at sample rate. Always expose the first failure
@@ -168,8 +191,10 @@ class Node : public rclcpp::Node {
     if (!wait.empty()) {
       std::ostringstream missing;
       for (int i = 0; i < 4; ++i) {
+        if (!enabled(i))
+          continue;
         if (!mounts.count(names[i]))
-          missing << labels[i] << "_TF ";
+          missing << labels[i] << "_extrinsic ";
         if (!info[i])
           missing << labels[i] << "_info ";
       }
@@ -181,7 +206,7 @@ class Node : public rclcpp::Node {
     }
     std::ostringstream silent;
     for (int i = 0; i < 5; ++i)
-      if (input[i].received && elapsed(input[i].seen) > 1.)
+      if (enabled(i) && input[i].received && elapsed(input[i].seen) > 1.)
         silent << labels[i] << " ";
     if (!silent.str().empty())
       RCLCPP_WARN(
@@ -191,6 +216,10 @@ class Node : public rclcpp::Node {
     std::ostringstream streams;
     streams << std::fixed << std::setprecision(1);
     for (int i = 0; i < 5; ++i) {
+      if (!enabled(i)) {
+        streams << labels[i] << "=disabled ";
+        continue;
+      }
       auto &d = input[i];
       streams << labels[i] << "=" << (d.received - d.previous) / dt
               << "Hz(age=" << input_age(i) << ",bad=" << d.rejected;
@@ -247,7 +276,7 @@ class Node : public rclcpp::Node {
                    filter.output.poses.size());
     }
   }
-  const std::array<std::string, 4> names = {
+  std::array<std::string, 4> names = {
       "stereo_left_optical_frame", "stereo_right_optical_frame",
       "mono_optical_frame", "tof_optical_frame"};
   void reset() {
@@ -296,7 +325,7 @@ class Node : public rclcpp::Node {
     if (!info[i])
       return invalid("missing CameraInfo");
     if (!mounts.count(names[i]))
-      return invalid("missing static TF");
+      return invalid("missing " + extrinsic_source + " extrinsics");
     auto &ci = *info[i];
     auto &k = ci.k;
     if (ci.width != m.width || ci.height != m.height || !m.width || !m.height ||
@@ -311,7 +340,7 @@ class Node : public rclcpp::Node {
       return invalid("ToF must be 8x8");
     accepted(i);
     auto &c = filter.cam[i];
-    const auto &b = mounts.at("imu_link");
+    const auto &b = mounts.at(imu_frame);
     const auto &p = mounts.at(names[i]);
     c.rot = b.rot.transpose() * p.rot;
     c.p = b.rot.transpose() * (p.p - b.p);
@@ -360,7 +389,7 @@ class Node : public rclcpp::Node {
               .01) {
         RCLCPP_ERROR_THROTTLE(
             get_logger(), steady_clock_, 3000,
-            "Stereo TF/projection mismatch, ignoring right image");
+            "Stereo extrinsics/projection mismatch, ignoring right image");
         frames[1].release();
       } else if (!logged_stereo) {
         RCLCPP_INFO(
@@ -382,7 +411,7 @@ class Node : public rclcpp::Node {
     }
   }
   void drain() {
-    if (!mounts.count("imu_link"))
+    if (!mounts.count(imu_frame))
       return;
     while (!queue.empty()) {
       auto it = queue.begin();
@@ -417,7 +446,8 @@ class Node : public rclcpp::Node {
         << (f.output.jump.size() ? "SUSPECTED_IMPACT"
             : f.t - s.event < .2 ? "RECOVERY"
                                  : "SMOOTH")
-        << " scale=" << f.scale << " stereo=" << s.stereo << " mono=" << s.mono
+        << " scale=" << f.scale << " scale_source=" << s.scale_source
+        << " enabled_mask=" << enabled_mask() << " stereo=" << s.stereo << " mono=" << s.mono
         << " right=" << s.right << " planes=" << s.planes
         << " clips=" << s.clips << " jumps=" << s.events
         << " confirmed=" << s.confirmed << " rejected=" << s.rejected
@@ -443,7 +473,7 @@ class Node : public rclcpp::Node {
         std::abs(f.t - stamp * 1e-9) > 1e-6)
       return;
     const auto &x = f.output.x;
-    const auto &b = mounts.at("imu_link");
+    const auto &b = mounts.at(imu_frame);
     V lever = -b.rot.transpose() * b.p;
     R U = x.rot * b.rot.transpose();
     V p = x.p + x.rot * lever, w = b.rot * x.w,
@@ -519,7 +549,41 @@ public:
     cfg.jerk = declare_parameter("jerk", cfg.jerk);
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
+    cfg.camera_enabled[0] = startupParam("enable.left", true);
+    cfg.camera_enabled[1] = startupParam("enable.right", true);
+    cfg.camera_enabled[2] = startupParam("enable.mono", true);
+    cfg.tof_enabled = startupParam("enable.tof", true);
     filter = Estimator(cfg);
+    extrinsic_source = startupParam("extrinsics.source", std::string("tf"));
+    if (extrinsic_source != "tf" && extrinsic_source != "yaml")
+      throw std::invalid_argument("extrinsics.source must be tf or yaml");
+    imu_frame = startupParam("frames.imu", imu_frame);
+    if (imu_frame.empty())
+      throw std::invalid_argument("frames.imu must be nonempty");
+    std::set<std::string> frame_ids{imu_frame, "base_link"};
+    for (int i = 0; i < 4; ++i) {
+      names[i] = startupParam(std::string("frames.") + labels[i], names[i]);
+      if (enabled(i) && (names[i].empty() || !frame_ids.insert(names[i]).second))
+        throw std::invalid_argument(std::string("invalid/duplicate frame: ") + labels[i]);
+    }
+    if (extrinsic_source == "yaml") {
+      mounts[imu_frame] = readMatrix("extrinsics.T_base_imu");
+      const auto &base_imu = mounts.at(imu_frame);
+      if (imu_frame == "base_link" &&
+          ((base_imu.rot - R::Identity()).norm() > 1e-8 || base_imu.p.norm() > 1e-8))
+        throw std::invalid_argument("IMU frame base_link requires identity T_base_imu");
+      for (int i = 0; i < 4; ++i) {
+        if (!enabled(i))
+          continue;
+        std::string key = std::string("extrinsics.T_imu_") + labels[i];
+        mounts[names[i]] = compose(mounts.at(imu_frame), readMatrix(key));
+        RCLCPP_INFO(get_logger(), "[CALIB] YAML %s loaded (IMU <- %s)",
+                    key.c_str(), names[i].c_str());
+      }
+      RCLCPP_INFO(get_logger(), "[CALIB] YAML extrinsics loaded; static TF not required");
+    } else if (imu_frame == "base_link") {
+      mounts[imu_frame] = Pose{};
+    }
     log_period = std::clamp(declare_parameter("log_period_sec", 1.0), .2, 60.);
     hold = 1000000LL *
            std::clamp<int64_t>(declare_parameter("reorder_ms", 40), 1, 300);
@@ -528,11 +592,18 @@ public:
     if (declare_parameter("publish_tf", true))
       tf = create_publisher<TF>("/tf", 50);
     auto sensor = rclcpp::SensorDataQoS().keep_last(12);
-    listen<TF>(
+    if (extrinsic_source == "tf") {
+      listen<TF>(
         "/tf_static", rclcpp::QoS(50).reliable().transient_local(),
         [this](TF::ConstSharedPtr m) {
           for (auto &tr : m->transforms)
-            if (tr.header.frame_id == "base_link") {
+            if (tr.header.frame_id == "base_link" &&
+                tr.child_frame_id != "base_link") {
+              bool needed = tr.child_frame_id == imu_frame;
+              for (int i = 0; i < 4; ++i)
+                needed |= enabled(i) && tr.child_frame_id == names[i];
+              if (!needed)
+                continue;
               auto &p = tr.transform.translation;
               auto &q = tr.transform.rotation;
               Eigen::Quaterniond rot(q.w, q.x, q.y, q.z);
@@ -547,16 +618,17 @@ public:
               }
             }
         });
+    }
     listen<Clock>("/clock", sensor, [this](Clock::ConstSharedPtr m) {
       int64_t ts = rclcpp::Time(m->clock).nanoseconds();
       if (ts + 100000000 < clock_stamp)
         reset();
       clock_stamp = ts;
     });
-    listen<Imu>("/imu/data", rclcpp::SensorDataQoS().keep_last(512),
+    listen<Imu>(startupParam("topics.imu", std::string("/imu/data")), rclcpp::SensorDataQoS().keep_last(512),
                 [this](Imu::ConstSharedPtr m) {
                   receive(4);
-                  if (m->header.frame_id == "imu_link") {
+                  if (m->header.frame_id == imu_frame) {
                     accepted(4);
                     enqueue<Imu>(m, 0);
                   } else
@@ -566,8 +638,14 @@ public:
                                          "/sensors/stereo/right",
                                          "/sensors/mono", "/sensors/tof"};
     for (int i = 0; i < 4; i++) {
+      const std::string prefix = std::string("topics.") + labels[i];
+      const auto info_topic = startupParam(prefix + "_info", topics[i] + "/camera_info");
+      const auto image_topic = startupParam(prefix + (i == 3 ? "_range" : "_image"),
+                                            topics[i] + (i == 3 ? "/range" : "/image_raw"));
+      if (!enabled(i))
+        continue;
       listen<Info>(
-          topics[i] + "/camera_info", sensor,
+          info_topic, sensor,
           [this, i](Info::ConstSharedPtr m) {
             if (m->header.frame_id == names[i]) {
               if (!info[i])
@@ -581,7 +659,7 @@ public:
                                    labels[i], m->header.frame_id.c_str());
             }
           });
-      listen<Image>(topics[i] + (i == 3 ? "/range" : "/image_raw"), sensor,
+      listen<Image>(image_topic, sensor,
                     [this, i](Image::ConstSharedPtr m) {
                       receive(i);
                       enqueue<Image>(m, i);
@@ -597,14 +675,27 @@ public:
                 cfg.window, cfg.features, hold / 1e6, cfg.accel_limit,
                 cfg.gyro_limit, cfg.jump ? "on" : "off", log_period);
     RCLCPP_INFO(get_logger(),
-                "[START] Waiting for static TF, CameraInfo and stationary IMU. "
-                "Output: /raviro/odometry, /raviro/status");
+                "[START] extrinsics=%s enabled_mask=0x%02x left=%d right=%d mono=%d tof=%d; "
+                "initialization=%s",
+                extrinsic_source.c_str(), enabled_mask(), int(enabled(0)),
+                int(enabled(1)), int(enabled(2)), int(enabled(3)),
+                cfg.stereo_enabled() ? "stereo+IMU" : "co-visible plane+visual+IMU");
+    RCLCPP_INFO(get_logger(),
+                "[START] Waiting for enabled CameraInfo and stationary IMU%s. "
+                "Output: /raviro/odometry, /raviro/status",
+                extrinsic_source == "tf" ? " and static TF" : "");
   }
 };
 } // namespace raviro
 int main(int argc, char **argv) {
   cv::setNumThreads(1);
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<raviro::Node>());
+  try {
+    rclcpp::spin(std::make_shared<raviro::Node>());
+  } catch (const std::exception &ex) {
+    RCLCPP_FATAL(rclcpp::get_logger("raviro"), "[CONFIG] %s", ex.what());
+    rclcpp::shutdown();
+    return 1;
+  }
   rclcpp::shutdown();
 }

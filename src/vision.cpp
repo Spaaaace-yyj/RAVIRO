@@ -42,7 +42,7 @@ bool planeSeed(const Estimate &s, const std::array<Camera, 4> &cams,
 }
 bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
             const Track &tr, M &H, D &z, bool &stereo, bool &on_plane,
-            bool allow_plane, double pixel_sigma) {
+            bool allow_plane, double pixel_sigma, bool prefer_plane = false) {
   if (tr.size() < 3 || tr.front().t == tr.back().t)
     return false;
   std::vector<View> views;
@@ -73,7 +73,7 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
       A.determinant() >= 1e-6 * views.size() * views.size() * views.size();
   V X;
   double span = (views.front().pose->p - views.back().pose->p).norm();
-  if (!stereo && allow_plane && (!triangulable || span < .08) &&
+  if (!stereo && allow_plane && (prefer_plane || !triangulable || span < .08) &&
       planeSeed(s, cams, views, X)) {
     on_plane = true;
   } else {
@@ -155,7 +155,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   for (int pass = 0; pass < 2; pass++) {
     int k = 0, st = 0, mo = 0, rt = 0, current = 0, now_stereo = 0, planar = 0;
     std::array<int, 3> used{};
-    bool allow_plane = s.poses.size() && t - stats.tof < .12 &&
+    bool allow_plane = cfg.tof_enabled && s.poses.size() && t - stats.tof < .12 &&
                        stats.tof_valid >= 56 && stats.tof_inliers >= 56 &&
                        (stats.tof_result == "fused" ||
                         stats.tof_result == "plane initialized");
@@ -165,7 +165,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       bool stereo = false, on_plane = false;
       if (!factor(s, cam, tr, J, r, stereo, on_plane,
                   allow_plane && tr.front().t >= stats.plane_since,
-                  cfg.pixel_sigma) &&
+                  cfg.pixel_sigma, !scale && !cfg.stereo_enabled()) &&
           !(on_plane &&
             factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma)))
         continue;
@@ -246,6 +246,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       if (stats.visual_stereo >= 5) {
         stats.metric = t;
         scale = true;
+        stats.scale_source = 1;
       }
       if (final) {
         stats.stereo += st;

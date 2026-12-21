@@ -2,7 +2,7 @@
 
 Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C++17 局部里程计，包含 ROS 2 Humble 节点和 MuJoCo 可复现测试。
 
-当前是仿真原型。默认前视双目、下视单目和下视 8×8 ToF，也支持下视双目、前视单目。前视和下视不需要公共视场。传感器安装方向由仿真发布的静态标定决定。估计器不读取真值里程计、PX4 位置、完整深度图或碰撞事件。
+当前是仿真原型。默认前视双目、下视单目和下视 8×8 ToF，也支持下视双目、前视单目。前视和下视不需要公共视场。传感器安装方向由静态 TF 或 YAML 固定外参决定。估计器不读取真值里程计、PX4 位置、完整深度图或碰撞事件。
 
 - [状态估计实现与近似](ALGORITHM.md)
 - [测试条件、实测误差和限制](TESTS.md)
@@ -21,7 +21,7 @@ source install/setup.bash
 ros2 launch drone_sim sim.launch.py joy:=false
 ```
 
-另一终端进入同一工作区，保持无人机静止，等初始化完成后再起飞。启动时需有效的 IMU 和满足几何条件的同步双目。估计器单独运行时只需构建 raviro。
+另一终端进入同一工作区，保持无人机静止，等初始化完成后再起飞。默认配置启动时需有效的 IMU 和满足几何条件的同步双目；可配置为共视单目与 ToF 辅助启动。估计器单独运行时只需构建 raviro。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -60,9 +60,61 @@ ros2 launch drone_sim sim.launch.py joy:=false \
 | /tf | odom → base_link，可在配置关闭，避免重复 TF 发布 |
 | /raviro/status | std_msgs/String，健康状态、运动模式、累计计数、观测年龄和 reset_id |
 
-`INITIALIZING` 时不输出米制里程计。初始化完成后，仿真配置默认 `publish_prediction: true`，即使进入 COASTING/LOST 也继续发布有限的预测位姿、协方差和状态；`pose_valid=0 predicted=1` 表示不能当作可靠定位使用。节点本身默认 `publish_prediction: false`（非仿真配置），只发布 TRACKING/DEGRADED。状态数据中的 stereo、mono、right 统计已结束并融合的轨迹，planes 统计有效平面帧，clips 包含饱和和非有限轴。jumps 是候选计数，confirmed、rejected、uncertain 是判别结果。年龄以秒计，首次观测前使用大于等于 100 的哨兵值。scale 表示本次初始化中曾建立双目尺度，当前可用性还需结合健康状态判断。
+`INITIALIZING` 时不输出米制里程计。初始化完成后，仿真配置默认 `publish_prediction: true`，即使进入 COASTING/LOST 也继续发布有限的预测位姿、协方差和状态；`pose_valid=0 predicted=1` 表示不能当作可靠定位使用。节点本身默认 `publish_prediction: false`（非仿真配置），只发布 TRACKING/DEGRADED。状态数据中的 stereo、mono、right 统计已结束并融合的轨迹，planes 统计有效平面帧，clips 包含饱和和非有限轴。jumps 是候选计数，confirmed、rejected、uncertain 是判别结果。年龄以秒计，首次观测前使用大于等于 100 的哨兵值。scale 表示本次初始化中曾建立米制尺度，当前可用性还需结合健康状态判断。
 
 `config/sim.yaml` 中默认重排 40 ms，按采集时刻输出，没有外推到系统当前时刻。缓存上限 512 个不同时间，过晚数据计入 late。若所有传感器均停止，消息也会停止，下游必须单独检查时间戳超时。仿真回退或已处理数据间隔大于 1 s 时清空状态并增加 reset_id。配置文件可通过 `ros2 launch raviro raviro.launch.py config:=/absolute/path.yaml` 覆盖。
+
+## 实机外参与可选传感器
+
+复制 [config/hardware.yaml](config/hardware.yaml)，填写实测外参、话题与 frame_id。无需修改源代码，也无需为了里程计单独发布静态 TF。原仿真配置仍使用 TF。
+
+```bash
+cp config/hardware.yaml ~/raviro_hardware.yaml  # 在 RAVIRO 仓库根目录
+# 编辑 ~/raviro_hardware.yaml，填写实际外参
+ros2 launch raviro raviro.launch.py config:=$HOME/raviro_hardware.yaml
+```
+
+### 外参方向与坐标约定
+
+`extrinsics.source: tf` 保留原有模式：订阅 `/tf_static`，读取 base_link 到各传感器直接连接的静态变换（不解析多级 TF 链）。`extrinsics.source: yaml` 时完全不订阅 `/tf_static`，外参在启动时读取并校验。两种模式都可以独立通过 `publish_tf` 控制输出 odom → base_link。YAML 只供估计器内部使用，不额外广播传感器静态 TF；RViz 等其他节点如需传感器 TF，可由 URDF/robot_state_publisher 统一发布。
+
+YAML 使用 ROS 2 双精度数组（16 个按行展开的数值，不是 OpenCV FileStorage 的 rows/cols/data 格式）；平移单位为米。T_parent_child 表示将 child 中的坐标变换到 parent：
+
+```text
+p_parent = R_parent_child * p_child + t_parent_child
+T_base_cam = T_base_imu * T_imu_cam
+```
+
+| 参数 | 含义 |
+|---|---|
+| extrinsics.T_base_imu | IMU 原生坐标系到 base_link；只有两系原点及轴方向一致时才填单位阵 |
+| extrinsics.T_imu_left | 左目校正后光学坐标系到 IMU |
+| extrinsics.T_imu_right | 右目校正后光学坐标系到 IMU |
+| extrinsics.T_imu_mono | 独立单目校正后的光学坐标系到 IMU |
+| extrinsics.T_imu_tof | ToF 8×8 射线光学坐标系到 IMU |
+
+相机光学坐标采用右/下/前（RDF），IMU 使用实际消息中的原生坐标。VINS-Fusion 的 body_T_cam0 若 body 即 IMU 且 cam0 即输入图像的校正光学坐标，可直接取 data 数组作为 T_imu_left；Kalibr 的 T_cam_imu 是反向变换，须求逆。若 Kalibr 标定的是原始图像，先结合双目 rectification 旋转转换至校正后光学系。双目要求校正后旋转平行、基线沿左目 +X，并与右目 CameraInfo.p[3] = -fx * baseline 一致。校正后的 K、零畸变和 P 仍由 CameraInfo 提供，而不是外参 YAML。ToF 的 CameraInfo 必须描述实际 8×8 射线顺序，range 必须是沿射线的斜距而非光轴 Z 深度。
+
+矩阵必须有限，最后一行为 [0, 0, 0, 1]，旋转在 SO(3) 内。硬件模板中示例矩阵均为注释，未提供实际外参时节点拒绝启动，防止将示例误当实机标定。禁用传感器的外参可省略。若 IMU 消息 frame_id 就是 base_link，需确认两系完全一致（YAML 模式强制 T_base_imu 为单位阵）。话题与 frame_id 在 `topics.*`、`frames.*` 配置，必须和消息实际字段一致。
+
+### 传感器组合
+
+以下开关在启动时读取，修改后重启节点。主动禁用的传感器不订阅图像/CameraInfo、不需要外参、不进入状态估计、不计入健康超时。IMU 目前仍为必需，初始化需静止。
+
+| 配置（IMU 均接入） | left | right | mono | tof | 冷启动 |
+|---|---|---|---|---|---|
+| 全传感器 | true | true | true | true | 双目 |
+| 不接 ToF | true | true | true | false | 双目 |
+| 不接独立单目 | true | true | false | true | 双目 |
+| 仅双目 | true | true | false | false | 双目 |
+| 不接左/右目之一 | false/true | true/false | true | true | 共视相机+ToF 平面 |
+| 仅下视单目+ToF | false | false | true | true | 共视相机+ToF 平面 |
+| 无双目且无 ToF | — | — | — | false | 暂不支持，拒绝配置 |
+| 无任何相机 | false | false | false | true/false | 不支持 |
+
+配置无双目时，需要 ToF 和至少一台相机共视近似平面，并通过现有几何/重投影门控；在短时间内获得至少三次有效平面视觉更新（每次至少 5 条轨迹、间隔至多 0.15 s），且 ToF 新鲜，才建立米制尺度。单独收到 ToF 平面、无共视、纯色图像或超距都不能触发尺度初始化。该模式不是通用单目 VIO 的运动尺度初始化，对地面平整度、纹理和距离有要求。运行中有双目配置但暂时遮挡的处理保持原样，正常启动仍依赖双目；未启用传感器和运行中失效的传感器是不同概念。
+
+`/raviro/status` 增加 `enabled_mask`（低 5 位依次为左、右、单目、ToF、IMU，例如仅双目+IMU 为 19）和 `scale_source`（0 未初始化、1 双目、2 共视平面视觉）。主动禁用在 RX 中显示 `disabled`，不接入 ToF/单目不会仅因此进入 DEGRADED。已启用传感器掉线仍按原健康规则判断。
 
 ## 工程边界
 
@@ -85,7 +137,7 @@ ros2 launch raviro raviro.launch.py log_level:=debug 2>&1 | tee raviro.log
 | 日志 | 含义 |
 |---|---|
 | START / CALIB | 启动参数、收到的静态外参及相机内参、双目基线校验 |
-| INIT | WAIT_IMU_TF（缺少 IMU 外参）、WAIT_IMU（未收到 IMU）、WAIT_STATIONARY_IMU（等待静止初始化）、WAIT_STEREO_SCALE（等待有效双目尺度） |
+| INIT | WAIT_IMU_TF（缺少 IMU 外参）、WAIT_IMU（未收到 IMU）、WAIT_STATIONARY_IMU（等待静止初始化）、WAIT_STEREO_SCALE（等待有效双目尺度）或 WAIT_PLANE_VISUAL_SCALE（等待共视平面视觉尺度） |
 | RX | 五路数据的接收频率、最近接收距当前墙钟的时间、累计拒收数；never 表示尚未收到。收到数据不代表参与融合 |
 | INPUT | 图像编码、尺寸、内参、frame_id 或外参不匹配等拒收原因 |
 | TRACK | 当前健康状态、最近图像帧特征数、各相机实际参与融合的轨迹数、平面辅助轨迹数、纯色标记及有效视觉/双目轨迹、最近 ToF 有效区/平面内点数和拟合结果、IMU 有效轴与累计削顶 |

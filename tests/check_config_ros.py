@@ -1,0 +1,168 @@
+"""Exercise real subscriptions and YAML-only calibration, without any TF publisher."""
+import math
+import os
+import signal
+import subprocess
+import tempfile
+import time
+
+import numpy as np
+import yaml
+import rclpy
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, Image, Imu
+from std_msgs.msg import String
+
+
+def matrix(rotation, translation=(0., 0., 0.)):
+    return [float(v) for row, offset in zip(rotation, translation)
+            for v in (*row, offset)] + [0., 0., 0., 1.]
+
+
+identity = matrix(((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+down = matrix(((1, 0, 0), (0, -1, 0), (0, 0, -1)))
+
+
+def stamp(message, frame, t):
+    sec = int(t)
+    message.header.frame_id = frame
+    message.header.stamp.sec = sec
+    message.header.stamp.nanosec = int((t - sec) * 1e9)
+    return message
+
+
+def run_case(node, mode):
+    stereo = mode == "stereo"
+    enabled = ("left", "right") if stereo else ("mono", "tof")
+    params = {
+        "use_sim_time": False, "publish_tf": False, "publish_prediction": False,
+        "reorder_ms": 80, "extrinsics.source": "yaml",
+        "extrinsics.T_base_imu": identity,
+        "topics.imu": "/config_test/imu", "frames.imu": "test_imu",
+    }
+    for label in ("left", "right", "mono", "tof"):
+        params["enable." + label] = label in enabled
+        params["frames." + label] = "test_" + label
+        params["topics." + label + "_info"] = "/config_test/" + label + "/info"
+        params["topics." + label + ("_range" if label == "tof" else "_image")] = (
+            "/config_test/" + label + "/data")
+    if stereo:
+        params["extrinsics.T_imu_left"] = identity
+        params["extrinsics.T_imu_right"] = matrix(
+            ((1, 0, 0), (0, 1, 0), (0, 0, 1)), (.04, 0., 0.))
+    else:
+        params["extrinsics.T_imu_mono"] = down
+        params["extrinsics.T_imu_tof"] = down
+    status, odom = [], []
+    subscribers = [
+        node.create_subscription(String, "/raviro/status",
+                                 lambda m: status.append(m.data), 10),
+        node.create_subscription(Odometry, "/raviro/odometry",
+                                 lambda m: odom.append(m), 10)]
+    pubs = {}
+    imu = node.create_publisher(Imu, "/config_test/imu", qos_profile_sensor_data)
+    for label in enabled:
+        pubs[label] = (
+            node.create_publisher(CameraInfo, "/config_test/" + label + "/info",
+                                  qos_profile_sensor_data),
+            node.create_publisher(Image, "/config_test/" + label + "/data",
+                                  qos_profile_sensor_data))
+    rng = np.random.default_rng(42)
+    left = rng.integers(0, 256, size=(240, 320), dtype=np.uint8)
+    right = np.roll(left, -8, axis=1)
+    y, x = np.mgrid[:8, :8]
+    distance = np.sqrt(1 + ((x-3.5)/5.)**2 + ((y-3.5)/5.)**2).astype("<f4")
+    data = {"left": left, "right": right, "mono": left, "tof": distance}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        config = os.path.join(tmp, "test.yaml")
+        logfile = os.path.join(tmp, "node.log")
+        with open(config, "w") as f:
+            yaml.safe_dump({"raviro": {"ros__parameters": params}}, f)
+        with open(logfile, "w") as log:
+            proc = subprocess.Popen(
+                ["ros2", "run", "raviro", "raviro_node", "--ros-args",
+                 "--params-file", config],
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                until = time.monotonic() + 15
+                while time.monotonic() < until:
+                    rclpy.spin_once(node, timeout_sec=.1)
+                    if (imu.get_subscription_count() and
+                            all(p.get_subscription_count() for pair in pubs.values()
+                                for p in pair)):
+                        break
+                    assert proc.poll() is None, "node exited during startup"
+                else:
+                    raise AssertionError("enabled subscriptions not discovered")
+                for label in set(("left", "right", "mono", "tof")) - set(enabled):
+                    for topic in ("info", "data"):
+                        assert not any(e.node_name == "raviro" for e in
+                                       node.get_subscriptions_info_by_topic(
+                                           f"/config_test/{label}/{topic}"))
+                assert not any(e.node_name == "raviro" for e in
+                               node.get_subscriptions_info_by_topic("/tf_static"))
+                start = time.time()
+                for i in range(75):
+                    t = start + i * .033
+                    for offset in (-.022, -.011, 0.):
+                        m = stamp(Imu(), "test_imu", t + offset)
+                        m.linear_acceleration.z = 9.81
+                        imu.publish(m)
+                    for label in enabled:
+                        f = 5. if label == "tof" else 200.
+                        h, w = data[label].shape
+                        cx, cy = (w-1)/2., (h-1)/2.
+                        ci = stamp(CameraInfo(), "test_" + label, t)
+                        ci.width, ci.height = w, h
+                        ci.k = [f, 0., cx, 0., f, cy, 0., 0., 1.]
+                        ci.p = [f, 0., cx, -8. if label == "right" else 0.,
+                                0., f, cy, 0., 0., 0., 1., 0.]
+                        im = stamp(Image(), "test_" + label, t)
+                        im.width, im.height = w, h
+                        im.encoding = "32FC1" if label == "tof" else "mono8"
+                        im.step = w * data[label].dtype.itemsize
+                        im.data = data[label].tobytes()
+                        pubs[label][0].publish(ci)
+                        pubs[label][1].publish(im)
+                    deadline = time.monotonic() + .035
+                    while time.monotonic() < deadline:
+                        rclpy.spin_once(node, timeout_sec=.003)
+                expected = "scale_source=1" if stereo else "scale_source=2"
+                mask = "enabled_mask=19" if stereo else "enabled_mask=28"
+                assert any(s.startswith("TRACKING ") and expected in s and mask in s
+                           for s in status), f"no healthy metric status: {status[-3:]}"
+                assert len(odom) > 10, f"only {len(odom)} odometry messages"
+                assert all(math.isfinite(m.pose.pose.position.z) for m in odom)
+                print(f"YAML-only {mode}: {len(odom)} odometry messages, TRACKING")
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGINT)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                log.flush()
+                with open(logfile) as f:
+                    print(f.read())
+                for pair in pubs.values():
+                    for p in pair:
+                        node.destroy_publisher(p)
+                node.destroy_publisher(imu)
+                for s in subscribers:
+                    node.destroy_subscription(s)
+                # Allow DDS to remove endpoints before the next case.
+                time.sleep(.5)
+
+
+if __name__ == "__main__":
+    rclpy.init()
+    node = rclpy.create_node("raviro_config_test")
+    try:
+        run_case(node, "stereo")
+        run_case(node, "plane")
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()

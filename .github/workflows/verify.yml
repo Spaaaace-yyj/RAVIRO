@@ -47,6 +47,11 @@ jobs:
           grep -F 'WAIT_IMU_TF' /tmp/raviro_idle.log
           grep -F 'imu=0.0Hz(age=never' /tmp/raviro_idle.log
           grep -F '[PERF] odom=0.0Hz' /tmp/raviro_idle.log
+      - name: YAML calibration and disabled sensor transport
+        run: |
+          source install/setup.bash
+          export ROS_DOMAIN_ID=93
+          python3 src/raviro/tests/check_config_ros.py
       - name: Core and deterministic fault injection
         run: ctest --test-dir build/raviro -V --output-on-failure
       - name: Build simulator ROS bridge

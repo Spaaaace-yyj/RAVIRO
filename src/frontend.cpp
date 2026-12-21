@@ -72,14 +72,20 @@ void Frontend::track(double time, int id, const cv::Mat &img,
 void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   if (!ready)
     return;
+  auto usable = frames;
+  for (int i = 0; i < 3; ++i)
+    if (!cfg.camera_enabled[i])
+      usable[i].release();
+  if (std::all_of(usable.begin(), usable.end(),
+                  [](const cv::Mat &im) { return im.empty(); }))
+    return;
   advance(time);
   if (!prior.poses.empty() && time <= prior.poses.back().t)
     return;
   // A stream can be alive while its image is fully occluded. Reject uniform
   // images before choosing a stereo or independent-right tracking mode.
-  auto usable = frames;
   for (int i = 0; i < 3; ++i) {
-    if (frames[i].empty())
+    if (usable[i].empty())
       continue;
     cv::Scalar mean, deviation;
     cv::meanStdDev(frames[i], mean, deviation);
@@ -100,7 +106,8 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   for (const auto &lm : prior.landmarks)
     live_map += !usable[lm.camera].empty();
   bool keep_anchor =
-      scale && !prior.jump.size() && live_map < 5 && t - stats.metric > .12 &&
+      scale && !prior.jump.size() && live_map < 5 &&
+      t - (cfg.stereo_enabled() ? stats.metric : stats.plane_metric) > .12 &&
       prior.poses.size() > size_t(cfg.window) &&
       time - prior.poses.front().t < 1.2 &&
       (prior.poses.front().p - prior.poses.back().p).norm() < .12 &&
@@ -236,6 +243,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   if (stats.visual_stereo >= 5) {
     stats.metric = t;
     scale = true;
+    stats.scale_source = 1;
   }
   // Only terminated tracks enter the persistent prior. Refit open tracks from
   // scratch.
@@ -250,5 +258,23 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   }
   output = prior;
   fuse(output, active, false);
+  // Planned non-stereo configurations can initialize from the existing
+  // metric plane+visual factor, not from a range reading alone. Require
+  // repeated successful current-time updates with fresh co-visible ranges.
+  if (!scale && !cfg.stereo_enabled()) {
+    if (stats.plane_metric == t && stats.visual_plane >= 5 &&
+        t - stats.tof < .12 && output.P.allFinite() &&
+        output.P.block<3, 3>(3, 3).trace() < 1. && !output.jump.size()) {
+      if (t - last_plane_init > .15 || last_plane_init < stats.plane_since)
+        plane_init_frames = 0;
+      last_plane_init = t;
+      if (++plane_init_frames >= 3) {
+        scale = true;
+        stats.scale_source = 2;
+      }
+    } else if (t - last_plane_init > .15) {
+      plane_init_frames = 0;
+    }
+  }
 }
 } // namespace raviro

@@ -4,6 +4,8 @@ namespace raviro {
 // Compress the valid ray endpoints to one local plane. Never add raw rays
 // again.
 void Estimator::range(double time, const cv::Mat &ranges) {
+  if (!cfg.tof_enabled)
+    return;
   stats.tof_valid = stats.tof_inliers = 0;
   stats.tof_result = "waiting for IMU initialization";
   if (!ready || ranges.type() != CV_32FC1 || ranges.total() != 64)

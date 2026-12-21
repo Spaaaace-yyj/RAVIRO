@@ -1,0 +1,68 @@
+# Copy this file and fill the measured matrices BEFORE use.
+# Without them, YAML mode intentionally refuses to start.
+raviro:
+  ros__parameters:
+    use_sim_time: false
+    publish_tf: true
+    publish_prediction: false
+    enable:
+      left: true
+      right: true
+      mono: true
+      tof: true
+    frames:
+      imu: imu_link
+      left: stereo_left_optical_frame
+      right: stereo_right_optical_frame
+      mono: mono_optical_frame
+      tof: tof_optical_frame
+    topics:
+      imu: /imu/data
+      left_image: /sensors/stereo/left/image_raw
+      left_info: /sensors/stereo/left/camera_info
+      right_image: /sensors/stereo/right/image_raw
+      right_info: /sensors/stereo/right/camera_info
+      mono_image: /sensors/mono/image_raw
+      mono_info: /sensors/mono/camera_info
+      tof_range: /sensors/tof/range
+      tof_info: /sensors/tof/camera_info
+    extrinsics:
+      source: yaml
+      # Row-major 4x4 T_parent_child; translation in metres.
+      # T_base_imu: maps raw IMU axes/origin into ROS base_link.
+      # T_imu_*: maps each RECTIFIED optical frame into the raw IMU frame.
+      # Uncomment and REPLACE the illustrative matrices with your calibration.
+      # T_base_imu: [1.0, 0.0, 0.0, 0.0,
+      #              0.0, 1.0, 0.0, 0.0,
+      #              0.0, 0.0, 1.0, 0.0,
+      #              0.0, 0.0, 0.0, 1.0]
+      # Illustration only: forward-looking pair, 0.10m baseline,
+      # coincident left/IMU origins, body FLU and optical RDF.
+      # T_imu_left:  [0.0, 0.0, 1.0, 0.0,
+      #              -1.0, 0.0, 0.0, 0.0,
+      #               0.0,-1.0, 0.0, 0.0,
+      #               0.0, 0.0, 0.0, 1.0]
+      # T_imu_right: [0.0, 0.0, 1.0, 0.0,
+      #              -1.0, 0.0, 0.0,-0.10,
+      #               0.0,-1.0, 0.0, 0.0,
+      #               0.0, 0.0, 0.0, 1.0]
+      # Illustration only: downward-facing sensors.
+      # T_imu_mono:  [0.0,-1.0, 0.0, 0.0,
+      #              -1.0, 0.0, 0.0, 0.0,
+      #               0.0, 0.0,-1.0, 0.0,
+      #               0.0, 0.0, 0.0, 1.0]
+      # T_imu_tof:   [0.0,-1.0, 0.0, 0.0,
+      #              -1.0, 0.0, 0.0, 0.0,
+      #               0.0, 0.0,-1.0, 0.0,
+      #               0.0, 0.0, 0.0, 1.0]
+    reorder_ms: 40
+    features: 70
+    window: 8
+    landmarks_per_camera: 8
+    pixel_sigma: 0.65
+    jerk: 10.0
+    angular: 3.0
+    accel_limit: 156.96
+    gyro_limit: 34.9
+    jump: true
+    log_period_sec: 1.0
