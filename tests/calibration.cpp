@@ -9,13 +9,14 @@ static cv::Point2d project(const Camera &c,const V &x) {
   return {c.fx*q.x()/q.z()+c.cx,c.fy*q.y()/q.z()+c.cy};
 }
 int main() {
-  // Regression using the supplied real D435 calibration (infra2 -> infra1).
-  auto l=poseFromMatrix({0.014951396012,0.018262040657,0.999721438016,0.034886592472,
-    -0.999884531189,-0.002443401972,0.014998469102,0.030151272510,
-    0.002716623985,-0.999830249421,0.018223399690,0.025814356174,0.,0.,0.,1.},"left");
-  auto r=poseFromMatrix({0.023055565700,0.018035276023,0.999571493045,0.036012206507,
-    -0.999729514464,-0.002640337838,0.023106850171,-0.021186434240,
-    0.003055944855,-0.999833864917,0.017969523259,0.025930811197,0.,0.,0.,1.},"right");
+  // Regression using the renewed independent Kalibr D435 / IMU calibrations.
+  // T_cam_imu was inverted to T_imu_cam, with infra2 left and infra1 right.
+  auto l=poseFromMatrix({ 0.008815938379789, 0.004176450064052, 0.999952417115607, 0.035830685286765,
+    -0.999956911658504, 0.002944494326795, 0.008803679886588, 0.028311004484154,
+    -0.002907586089836,-0.999986943523774, 0.004202228588290, 0.023370915175772,0.,0.,0.,1.},"left");
+  auto r=poseFromMatrix({ 0.017382529679183, 0.003897641277889, 0.999841315436816, 0.036687835549473,
+    -0.999846288221351, 0.002358851980790, 0.017373420714457,-0.023147625579881,
+    -0.002290762305679,-0.999989622051051, 0.003938044979081, 0.023299760582829,0.,0.,0.,1.},"right");
   auto kl=pinhole(640,480,{387.4960362105095,385.2324055812512,317.00416301685044,235.6869547919801},
     {0.0022644594892470902,-0.00022404584408437317,-0.0007393497537651941,-0.0004762722386786741},false,"left");
   auto kr=pinhole(640,480,{385.84369939532115,383.62156638657694,314.1686121552123,236.47845813877802},
@@ -23,7 +24,7 @@ int main() {
   auto rect=stereoCalibration(kl,kr,l,r);
   const auto &a=rect[0].cam,&b=rect[1].cam;
   double baseline=(r.p-l.p).norm();
-  check(std::abs(baseline-.051350177244856)<1e-8,"baseline measured in metres");
+  check(std::abs(baseline-0.051465817564828)<1e-8,"baseline measured in metres");
   check((a.rot-b.rot).norm()<1e-8,"rectified orientations coincide");
   V x=a.p+a.rot*V(.14,.2,2.);
   auto u=project(a,x),v=project(b,x);

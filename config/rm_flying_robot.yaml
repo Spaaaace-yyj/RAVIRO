@@ -1,6 +1,7 @@
 # RM_flying_robot_control 实机标定（前视 D435 双目 + 下视 IMX214 + PX4 IMU）。
-# 来源：2026-12-21 用户提供的 euroc_d435_imu_config.yaml、left.yaml、right.yaml、
-#       down_camera_calib_data-results-cam.txt、down_camera_imu_calib_data-results-imucam.txt。
+# 来源：2026-12-21 用户重新标定的 camera_imu_calib_data-camchain-imucam.yaml（infra2）
+#       和 camera_imu_calib_data-camchain-imucam(1).yaml（infra1）。
+#       下视沿用 down_camera_calib_data-results-cam.txt、down_camera_imu_calib_data-results-imucam.txt。
 # 此文件只启动里程计，不会启动驱动、解锁、切换飞控定位源。
 # 首次使用请在无桨/安全台架确认话题、轴向、时间基准、图像尺寸、焦距与实际标定一致。
 raviro:
@@ -17,7 +18,8 @@ raviro:
       tof: false                 # 尚无本机 ToF 实测标定与驱动接口；不得直接启用示例外参
 
     # 2. ROS 话题 / header.frame_id。前双目已经由 D435 驱动旋转 180°：
-    # 标定定义 cam0 = infra2（左），cam1 = infra1（右），不可交换。
+    # 两份 Kalibr 文件分别为单相机-IMU 标定，均叫 cam0；按 rostopic 区分：
+    # infra2 = 左，infra1 = 右，不可交换。
     # 保持与标定时完全一致的分辨率、旋转、裁剪、曝光模式和 IMX214 焦位。
     # frame_id 必须是消息实际 header.frame_id；RealSense 名称取项目默认 camera_name。
     frames:
@@ -50,16 +52,16 @@ raviro:
                    0.0, 1.0, 0.0, 0.0,
                    0.0, 0.0, 1.0, 0.0,
                    0.0, 0.0, 0.0, 1.0]
-      # VINS-Fusion body_T_cam0（infra2 光学 -> 标定 IMU FLU）：原值，不求逆。
-      T_imu_left: [0.014951396012, 0.018262040657, 0.999721438016, 0.034886592472,
-                  -0.999884531189,-0.002443401972, 0.014998469102, 0.030151272510,
-                   0.002716623985,-0.999830249421, 0.018223399690, 0.025814356174,
+      # Kalibr infra2 的 T_cam_imu 求逆得到 T_imu_left（相机光学系 -> IMU FLU）。
+      T_imu_left: [ 0.008815938379789, 0.004176450064052, 0.999952417115607, 0.035830685286765,
+                  -0.999956911658504, 0.002944494326795, 0.008803679886588, 0.028311004484154,
+                  -0.002907586089836,-0.999986943523774, 0.004202228588290, 0.023370915175772,
+                  0.0,0.0,0.0,1.0]
+      # Kalibr infra1 的 T_cam_imu 求逆得到 T_imu_right（相机光学系 -> IMU FLU）。
+      T_imu_right: [ 0.017382529679183, 0.003897641277889, 0.999841315436816, 0.036687835549473,
+                   -0.999846288221351, 0.002358851980790, 0.017373420714457,-0.023147625579881,
+                   -0.002290762305679,-0.999989622051051, 0.003938044979081, 0.023299760582829,
                    0.0,0.0,0.0,1.0]
-      # VINS-Fusion body_T_cam1（infra1 光学 -> 同一个 IMU FLU）。
-      T_imu_right: [0.023055565700, 0.018035276023, 0.999571493045, 0.036012206507,
-                   -0.999729514464,-0.002640337838, 0.023106850171,-0.021186434240,
-                    0.003055944855,-0.999833864917, 0.017969523259, 0.025930811197,
-                    0.0,0.0,0.0,1.0]
       # Kalibr T_ic（cam0 -> imu0），不是 T_ci；直接使用报告打印的 T_ic。
       # IMX214 光轴接近 -IMU Z，符合下视布局；报告仅有 8 位小数。
       T_imu_mono: [-0.70975591, 0.70419465,-0.01887979,-0.01013916,
@@ -76,7 +78,7 @@ raviro:
     intrinsics:
       source: yaml
       left:
-        width: 640              # 上传的 left.yaml 实际为 640x480；VINS 首行 848 为旧注释
+        width: 640              # Kalibr infra2 标定分辨率；内参与上一版一致
         height: 480
         K: [387.4960362105095, 385.2324055812512, 317.00416301685044, 235.6869547919801]
         D: [0.0022644594892470902, -0.00022404584408437317,
@@ -101,11 +103,11 @@ raviro:
         # D: [0.0, 0.0, 0.0, 0.0] # ToF 不做图像插值，必须为零
 
     # 5. 时间外参。t_estimator = header.stamp + offset_sec（秒）。
-    # IMU 是参考时钟。下面两个数来自标定，要求当前驱动与标定时使用同一时间基准。
+    # IMU 是参考时钟。每个相机的偏移独立来自标定，要求当前驱动与标定时使用同一时间基准。
     # 不会修复 PX4 boot time 与 ROS Unix time 不一致；也不可与上游重复补偿。
     timing:
-      left_offset_sec: 0.003373563583910677   # VINS td: t_imu = t_image0 + td
-      right_offset_sec: 0.003373563583910677  # 同一 D435 双目时间偏移；右目未单独标定
+      left_offset_sec: 0.003368048662688498   # Kalibr infra2: t_imu = t_cam + shift
+      right_offset_sec: 0.0033381537889897025 # Kalibr infra1: 独立标定时间偏移
       mono_offset_sec: -0.005995879439673315  # Kalibr: t_imu = t_cam + shift
       tof_offset_sec: 0.0                    # 未标定
       stereo_tolerance_ms: 3.0               # 0=严格同戳；允许最大 3 ms 近似同帧，配对后用较早时刻

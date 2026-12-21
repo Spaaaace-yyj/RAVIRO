@@ -124,11 +124,11 @@ T_base_cam = T_base_imu * T_imu_cam
 ros2 launch raviro raviro.launch.py config:=$(ros2 pkg prefix --share raviro)/config/rm_flying_robot.yaml
 ```
 
-文件保存 2026-12-21 的 VINS-Fusion 前视双目及 Kalibr 下视 IMX214 标定；默认 IMU、双目及单目启用，未标定 ToF 禁用。D435 的 cam0 为旋转后 infra2，cam1 为 infra1；左右基线长度约 51.35 mm，原始相对旋转约 0.465°，不能把它们强行简化为平行理想双目。输入为实测的 640×480 图像（VINS 文件首行 848×480 是与其实际宽高不一致的注释）。下视 IMX214 按项目驱动的 640×480 默认尺寸配置，标定文本未显式给出尺寸，须实机确认；固定相机焦位、转向和裁剪。三组矩阵的 IMU 坐标均假设为同一 /px4/imu FLU。base_link 暂取 IMU 原点与轴向，未测量机体几何中心杆臂。
+文件保存 2026-12-21 重新进行的 Kalibr 前视双目-IMU 标定（infra2 与 infra1 分别标定）及原 Kalibr 下视 IMX214 标定；默认 IMU、双目及单目启用，未标定 ToF 禁用。D435 两份标定文件均使用 cam0，按 rostopic 区分：旋转后 infra2 为左目，infra1 为右目；T_cam_imu 求逆后写入 T_imu_left/right。左右基线长度约 51.47 mm，原始相对旋转约 0.492°，不能把它们强行简化为平行理想双目。输入为两份 Kalibr 文件记录的 640×480 图像，双目内参与畸变系数和上一版一致。下视 IMX214 按项目驱动的 640×480 默认尺寸配置，标定文本未显式给出尺寸，须实机确认；固定相机焦位、转向和裁剪。三组矩阵的 IMU 坐标均假设为同一 /px4/imu FLU。base_link 暂取 IMU 原点与轴向，未测量机体几何中心杆臂。
 
 - `intrinsics.source: yaml`：不需要 CameraInfo；每路 `width`、`height`、`K: [fx, fy, cx, cy]`（像素）和 `D: [k1,k2,p1,p2]`（可添加 k3）描述实际输入图像。使用同一份标定的传感器外参。两眼必须用同一种内参源；YAML 内参要求 YAML 外参，避免运行时 TF 变化与预计算映射不一致。
 - `intrinsics.source: camera_info`：默认兼容仿真，按原零畸变 K/P 接口；每路还可以用 `intrinsics.<sensor>.source` 单独覆盖，例如 ToF 继续读取 CameraInfo。ToF 不做重采样；YAML 模式只接受 8×8、零 D 的射线针孔近似。
-- `timing.<sensor>_offset_sec`：图像头时间戳加上标定偏移后进入时间排序。前双目 +3.373564 ms，下视 -5.995879 ms；上游不能重复补偿，PX4/ROS 必须已经共用时间基准。
+- `timing.<sensor>_offset_sec`：图像头时间戳加上标定偏移后进入时间排序。左目 +3.368049 ms、右目 +3.338154 ms（独立标定，差约 29.9 μs），下视 -5.995879 ms；上游不能重复补偿，PX4/ROS 必须已经共用时间基准。
 - `timing.stereo_tolerance_ms`：默认 0（严格同戳），实机配置 3 ms。缓存中取最接近的后续异眼帧，使用较早的校正时间作为共同曝光时刻近似；不保证高速转动下不受时间误差影响。未配对图像走独立视觉跟踪，不丢弃其他时间戳的 IMU、单目或 ToF。status 提供 stereo_pairs 和 async_pairs。
 - 实机配置默认不发布 odom→base_link TF、不发布 LOST/COASTING 预测 odom，便于和 VINS 在台架上并行验证；不要在没有完成输入同步、位姿/轴向验证和失效保护之前接入飞控闭环。
 
