@@ -111,7 +111,13 @@ raviro:
       stereo_tolerance_ms: 3.0               # 0=严格同戳；允许最大 3 ms 近似同帧，配对后用较早时刻
     reorder_ms: 40              # 异步排序缓冲；必须大于 stereo_tolerance_ms。增加会引入输出延迟
 
-    # 6. 估计器参数，以下延用 RAVIRO 原默认值，不是标定报告噪声的直接换算。
+    # 6. 多核计算（A7Z 首轮台架测试配置）。ROS 接收与估计始终独立。
+    compute:
+      vision_threads: 3          # 视觉独立任务 OpenMP 线程数（含调用线程），1=关闭
+      opencv_threads: 2          # OpenCV 内部并行上限；如 CPU 争用则调为 1
+      max_visual_lag_ms: 250.0   # 超过此采集时间积压时跳过旧相机帧；IMU/ToF 不因此跳过；0=关闭
+
+    # 7. 估计器参数，以下延用 RAVIRO 原默认值，不是标定报告噪声的直接换算。
     features: 70                # 每个相机前端最大跟踪特征数
     window: 8                   # 滑窗最大视觉克隆数
     landmarks_per_camera: 8     # 每个相机最多保留的成熟有深度路标

@@ -1,4 +1,5 @@
 #include "raviro.hpp"
+#include "parallel.hpp"
 namespace raviro {
 namespace {
 struct View {
@@ -159,16 +160,28 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
                        stats.tof_valid >= 56 && stats.tof_inliers >= 56 &&
                        (stats.tof_result == "fused" ||
                         stats.tof_result == "plane initialized");
-    for (auto &tr : tracks) {
+    struct Result {
       M J;
       D r;
-      bool stereo = false, on_plane = false;
+      bool stereo = false, on_plane = false, valid = false;
+    };
+    std::vector<Result> results(tracks.size());
+    // Both iterated passes linearize at one immutable state snapshot.
+    // Per-track work is independent; stack results in original order.
+    parallelFor(int(tracks.size()), tracks.size() >= 16 ? cfg.vision_threads : 1,
+                [&](int index) {
+      const auto &tr = tracks[index];
+      auto &result = results[index];
+      auto &J = result.J;
+      auto &r = result.r;
+      auto &stereo = result.stereo;
+      auto &on_plane = result.on_plane;
       if (!factor(s, cam, tr, J, r, stereo, on_plane,
                   allow_plane && tr.front().t >= stats.plane_since,
                   cfg.pixel_sigma, !scale && !cfg.stereo_enabled()) &&
           !(on_plane &&
             factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma)))
-        continue;
+        return;
       if (pass) {
         if (on_plane) {
           M B0(3, 2), B1(3, 2);
@@ -184,6 +197,15 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
       }
+      result.valid = true;
+    });
+    for (size_t index = 0; index < tracks.size(); ++index) {
+      const auto &tr = tracks[index];
+      const auto &result = results[index];
+      if (!result.valid) continue;
+      const auto &J = result.J;
+      const auto &r = result.r;
+      const bool stereo = result.stereo, on_plane = result.on_plane;
       H.middleRows(k, r.size()) = J;
       z.segment(k, r.size()) = r + J * delta;
       k += r.size();

@@ -20,6 +20,12 @@ def matrix(rotation, translation=(0., 0., 0.)):
             for v in (*row, offset)] + [0., 0., 0., 1.]
 
 
+class NoAliasSafeDumper(yaml.SafeDumper):
+    # ROS 2 Humble's parameter parser does not support YAML aliases.
+    def ignore_aliases(self, data):
+        return True
+
+
 identity = matrix(((1, 0, 0), (0, 1, 0), (0, 0, 1)))
 down = matrix(((1, 0, 0), (0, -1, 0), (0, 0, -1)))
 
@@ -39,6 +45,7 @@ def run_case(node, mode):
     params = {
         "use_sim_time": False, "publish_tf": False, "publish_prediction": False,
         "reorder_ms": 80, "extrinsics.source": "yaml",
+        "compute.vision_threads": 3, "compute.opencv_threads": 1,
         "extrinsics.T_base_imu": identity,
         "topics.imu": "/config_test/imu", "frames.imu": "test_imu",
     }
@@ -91,7 +98,7 @@ def run_case(node, mode):
         config = os.path.join(tmp, "test.yaml")
         logfile = os.path.join(tmp, "node.log")
         with open(config, "w") as f:
-            yaml.safe_dump({"raviro": {"ros__parameters": params}}, f)
+            yaml.dump({"raviro": {"ros__parameters": params}}, f, Dumper=NoAliasSafeDumper)
         with open(logfile, "w") as log:
             proc = subprocess.Popen(
                 ["ros2", "run", "raviro", "raviro_node", "--ros-args",
@@ -151,6 +158,11 @@ def run_case(node, mode):
                     deadline = time.monotonic() + .035
                     while time.monotonic() < deadline:
                         rclpy.spin_once(node, timeout_sec=.003)
+                # The estimator runs on a separate thread; let its reorder
+                # buffer flush while keeping the subscriber responsive.
+                deadline = time.monotonic() + 2.
+                while time.monotonic() < deadline:
+                    rclpy.spin_once(node, timeout_sec=.02)
                 expected = "scale_source=1" if stereo else "scale_source=2"
                 mask = "enabled_mask=19" if stereo else "enabled_mask=28"
                 assert any(s.startswith("TRACKING ") and expected in s and mask in s

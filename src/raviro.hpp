@@ -23,6 +23,7 @@ struct Config {
   double accel_limit = 156.96, gyro_limit = 34.9, jerk = 10, angular = 3,
          pixel_sigma = .65;
   int features = 70, window = 8, landmarks_per_camera = 8;
+  int vision_threads = 1; // independent tracking/factor jobs; 1 = serial
   bool jump = true;
   std::array<bool, 3> camera_enabled{true, true, true};
   bool tof_enabled = true;

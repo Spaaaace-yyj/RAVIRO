@@ -4,6 +4,11 @@
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <set>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <iomanip>
 #include <map>
 #include <nav_msgs/msg/odometry.hpp>
@@ -55,7 +60,28 @@ class Node : public rclcpp::Node {
   rclcpp::Publisher<Odom>::SharedPtr odom;
   rclcpp::Publisher<Status>::SharedPtr status;
   rclcpp::Publisher<TF>::SharedPtr tf;
-  rclcpp::TimerBase::SharedPtr timer;
+  // Only the estimator worker may access filter, calibration and reorder queue.
+  // The ROS executor enqueues immutable shared messages, regardless of vision load.
+  struct Pending {
+    Tick::time_point arrival;
+    bool visual;
+    std::function<void()> action;
+  };
+  std::mutex ingress_mutex;
+  std::condition_variable ingress_cv;
+  std::deque<Pending> ingress;
+  std::thread worker;
+  bool stop_worker = false, ingress_discontinuity = false;
+  static constexpr size_t ingress_capacity = 1024;
+  std::array<uint64_t, 5> rx_received{};
+  std::array<Tick::time_point, 5> rx_seen{};
+  uint64_t rx_dropped = 0;
+  // Worker-owned snapshots for diagnostics.
+  size_t ingress_depth = 0, ingress_peak = 0;
+  uint64_t ingress_dropped = 0, visual_skipped = 0;
+  double ingress_delay_ms = 0.;
+  int64_t max_visual_lag = 0;
+  Tick::time_point callback_arrival{};
   std::map<std::string, Pose> mounts;
   std::array<Info::ConstSharedPtr, 4> info;
   std::array<bool, 4> yaml_intrinsics{};
@@ -122,7 +148,7 @@ class Node : public rclcpp::Node {
   bool publish_prediction = false;
   Tick::time_point last_log = Tick::now();
   uint64_t odom_count = 0, previous_odom = 0, batches = 0;
-  double total_ms = 0, max_ms = 0, visual_ms = 0, tof_ms = 0;
+  double total_ms = 0, max_ms = 0, visual_ms = 0, tof_ms = 0, decode_ms = 0;
   std::string previous_health;
   int previous_mask = -1, previous_events = 0, previous_confirmed = 0,
       previous_rejected = 0, previous_uncertain = 0;
@@ -130,10 +156,6 @@ class Node : public rclcpp::Node {
   V last_gyro = V::Zero(), last_accel = V::Zero();
   static double elapsed(Tick::time_point start) {
     return std::chrono::duration<double>(Tick::now() - start).count();
-  }
-  void receive(int i) {
-    input[i].received++;
-    input[i].seen = Tick::now();
   }
   void reject(int i, const std::string &reason) {
     auto &d = input[i];
@@ -304,9 +326,17 @@ class Node : public rclcpp::Node {
     RCLCPP_INFO(
         get_logger(),
         "[PERF] odom=%.1fHz queue=%zu late=%d overflow=%d batch_avg=%.3fms "
-        "max=%.3fms last_visual=%.2fms last_tof=%.2fms",
+        "max=%.3fms last_visual=%.2fms last_tof=%.2fms last_decode=%.2fms "
+        "ingress=%zu peak=%zu ingress_wait_max=%.2fms ingress_drop=%llu "
+        "queue_lag=%.2fms visual_skipped=%llu",
         (odom_count - previous_odom) / dt, queue.size(), late, overflow,
-        batches ? total_ms / batches : 0., max_ms, visual_ms, tof_ms);
+        batches ? total_ms / batches : 0., max_ms, visual_ms, tof_ms, decode_ms,
+        ingress_depth, ingress_peak, ingress_delay_ms,
+        static_cast<unsigned long long>(ingress_dropped),
+        (latest >= 0 && last >= 0) ? (latest-last)/1e6 : 0.,
+        static_cast<unsigned long long>(visual_skipped));
+    ingress_peak = 0;
+    ingress_delay_ms = 0.;
     previous_odom = odom_count;
     batches = 0;
     total_ms = max_ms = 0;
@@ -334,7 +364,7 @@ class Node : public rclcpp::Node {
     last = latest = published = -1;
     resets++;
     logged_ready = logged_scale = logged_stereo = false;
-    visual_ms = tof_ms = 0;
+    visual_ms = tof_ms = decode_ms = 0;
     previous_health.clear();
     previous_mask = -1;
     previous_events = previous_confirmed = previous_rejected =
@@ -343,9 +373,72 @@ class Node : public rclcpp::Node {
                 resets);
   }
   template <class Msg, class F>
-  void listen(std::string topic, const rclcpp::QoS &qos, F fn) {
+  void listen(std::string topic, const rclcpp::QoS &qos, F fn, int stream = -1) {
     subs.push_back(create_subscription<Msg>(
-        topic, qos, [fn](typename Msg::ConstSharedPtr m) { fn(m); }));
+        topic, qos, [this, fn, stream](typename Msg::ConstSharedPtr m) {
+          const auto arrival = Tick::now();
+          const bool visual = stream >= 0 && stream < 3;
+          {
+            std::lock_guard<std::mutex> lock(ingress_mutex);
+            if (stop_worker) return;
+            if (stream >= 0) {
+              ++rx_received[stream];
+              rx_seen[stream] = arrival;
+            }
+            if (ingress.size() >= ingress_capacity) {
+              // Prefer sacrificing camera frames over IMU, ToF or calibration.
+              auto victim = std::find_if(ingress.begin(), ingress.end(),
+                                         [](const Pending &p) { return p.visual; });
+              ++rx_dropped;
+              if (victim != ingress.end()) ingress.erase(victim);
+              else if (visual) return;
+              else {
+                ingress.pop_front();
+                ingress_discontinuity = true;
+              }
+            }
+            ingress.push_back({arrival, visual, [fn, m]() { fn(m); }});
+          }
+          ingress_cv.notify_one();
+        }));
+  }
+  void runWorker() {
+    while (rclcpp::ok()) {
+      std::deque<Pending> pending;
+      bool discontinuity = false;
+      {
+        std::unique_lock<std::mutex> lock(ingress_mutex);
+        ingress_cv.wait_for(lock, std::chrono::milliseconds(3),
+                            [&] { return stop_worker || !ingress.empty(); });
+        if (stop_worker) return;
+        pending.swap(ingress);
+        ingress_depth = pending.size();
+        ingress_peak = std::max(ingress_peak, ingress_depth);
+        ingress_dropped = rx_dropped;
+        discontinuity = ingress_discontinuity;
+        ingress_discontinuity = false;
+        for (size_t i = 0; i < input.size(); ++i) {
+          input[i].received = rx_received[i];
+          input[i].seen = rx_seen[i];
+        }
+      }
+      try {
+        if (discontinuity) {
+          RCLCPP_ERROR(get_logger(), "[PERF] Ingress overflow lost nonvisual data; resetting estimation");
+          reset();
+        }
+        for (auto &p : pending) {
+          callback_arrival = p.arrival;
+          ingress_delay_ms = std::max(ingress_delay_ms, elapsed(p.arrival) * 1000.);
+          p.action();
+        }
+        drain();
+        log_summary();
+      } catch (const std::exception &ex) {
+        RCLCPP_ERROR(get_logger(), "[WORKER] %s", ex.what());
+        reset();
+      }
+    }
   }
   template <class Msg> void enqueue(std::shared_ptr<const Msg> m, int i) {
     int64_t t = rclcpp::Time(m->header.stamp).nanoseconds();
@@ -356,14 +449,26 @@ class Node : public rclcpp::Node {
       return;
     }
     latest = std::max(latest, t);
+    auto inserted = queue.try_emplace(t);
+    auto &batch = inserted.first->second;
+    if (inserted.second) batch.arrival = callback_arrival;
     if constexpr (std::is_same_v<Msg, Imu>)
-      queue[t].imu = m;
+      batch.imu = m;
     else
-      queue[t].image.at(i) = m;
-    if (queue.size() > 512) {
-      queue.erase(queue.begin());
-      overflow++;
-      late++;
+      batch.image.at(i) = m;
+    if (queue.size() > 2048) {
+      auto victim = std::find_if(queue.begin(), queue.end(), [](const auto &entry) {
+        return !entry.second.imu && !entry.second.image[3];
+      });
+      ++overflow;
+      if (victim != queue.end()) {
+        for (int j = 0; j < 3; ++j)
+          visual_skipped += bool(victim->second.image[j]);
+        queue.erase(victim);
+      } else {
+        RCLCPP_ERROR(get_logger(), "[PERF] Reorder queue overflow; resetting estimation");
+        reset();
+      }
     }
   }
   cv::Mat decode(const Image &m, int i) {
@@ -422,9 +527,16 @@ class Node : public rclcpp::Node {
     }
     std::array<cv::Mat, 3> frames;
     bool any = false;
+    double decode_total = 0.;
+    bool camera_received = false;
     for (int i = 0; i < 4; i++)
       if (batch.image[i]) {
+        auto decode_start = Tick::now();
         auto mat = decode(*batch.image[i], i);
+        if (i < 3) {
+          camera_received = true;
+          decode_total += elapsed(decode_start) * 1000.;
+        }
         if (mat.empty())
           continue;
         if (i == 3) {
@@ -436,6 +548,7 @@ class Node : public rclcpp::Node {
           any = true;
         }
       }
+    if (camera_received) decode_ms = decode_total;
     if (!frames[0].empty() && !frames[1].empty()) {
       auto &l = filter.cam[0];
       auto &r = filter.cam[1];
@@ -492,6 +605,7 @@ class Node : public rclcpp::Node {
   void drain() {
     if (!mounts.count(imu_frame))
       return;
+    const auto slice = Tick::now();
     while (!queue.empty()) {
       auto it = queue.begin();
       if (latest - it->first < hold &&
@@ -504,6 +618,18 @@ class Node : public rclcpp::Node {
         reset();
       last = entry.key();
       pairStereo(last, entry.mapped());
+      // On real hardware discard excessively old camera work as a whole
+      // stereo pair, but retain IMU and ToF measurements at this timestamp.
+      if (max_visual_lag && latest-last > max_visual_lag) {
+        for (int i = 0; i < 3; ++i) {
+          visual_skipped += bool(entry.mapped().image[i]);
+          entry.mapped().image[i].reset();
+        }
+        if (!entry.mapped().imu && !entry.mapped().image[3]) {
+          if (elapsed(slice) >= .004) break;
+          continue;
+        }
+      }
       try {
         auto began = Tick::now();
         process(last, entry.mapped());
@@ -516,6 +642,9 @@ class Node : public rclcpp::Node {
         reset();
         break;
       }
+      // Finish the current atomic state update before pulling fresh ingress.
+      if (elapsed(slice) >= .004)
+        break;
     }
   }
   void report(int64_t stamp) {
@@ -534,6 +663,9 @@ class Node : public rclcpp::Node {
         << " confirmed=" << s.confirmed << " rejected=" << s.rejected
         << " uncertain=" << s.uncertain << " score=" << s.score
         << " late=" << late << " reset_id=" << resets << " imu_mask=" << s.mask
+        << " ingress_drop=" << ingress_dropped
+        << " visual_skipped=" << visual_skipped
+        << " queue_lag_ms=" << (latest >= 0 && last >= 0 ? (latest-last)/1e6 : 0.)
         << " plane_visual=" << s.visual_plane << " map_visual=" << s.visual_map
         << " map_count=" << s.map_count << " map_added=" << s.map_added
         << " map_rejected=" << s.map_rejected
@@ -630,6 +762,20 @@ public:
     cfg.jerk = declare_parameter("jerk", cfg.jerk);
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
+    cfg.vision_threads = startupParam("compute.vision_threads", 1);
+    const int opencv_threads = startupParam("compute.opencv_threads", 1);
+    const double max_lag = startupParam("compute.max_visual_lag_ms", 0.);
+    if (cfg.vision_threads < 1 || cfg.vision_threads > 8 ||
+        opencv_threads < 1 || opencv_threads > 8 ||
+        !std::isfinite(max_lag) || max_lag < 0 || max_lag > 5000)
+      throw std::invalid_argument("compute: threads must be 1..8, max_visual_lag_ms 0..5000");
+#ifndef _OPENMP
+    if (cfg.vision_threads > 1)
+      RCLCPP_WARN(get_logger(), "[COMPUTE] OpenMP unavailable; using serial visual jobs");
+    cfg.vision_threads = 1;
+#endif
+    cv::setNumThreads(opencv_threads);
+    max_visual_lag = std::llround(max_lag * 1e6);
     cfg.camera_enabled[0] = startupParam("enable.left", true);
     cfg.camera_enabled[1] = startupParam("enable.right", true);
     cfg.camera_enabled[2] = startupParam("enable.mono", true);
@@ -683,6 +829,8 @@ public:
     log_period = std::clamp(declare_parameter("log_period_sec", 1.0), .2, 60.);
     hold = 1000000LL *
            std::clamp<int64_t>(declare_parameter("reorder_ms", 40), 1, 300);
+    if (max_visual_lag && max_visual_lag <= hold)
+      throw std::invalid_argument("max_visual_lag_ms must be greater than reorder_ms (or zero)");
     if (stereo_tolerance >= hold)
       throw std::invalid_argument("stereo tolerance must be smaller than reorder_ms");
     odom = create_publisher<Odom>("/raviro/odometry", 10);
@@ -726,13 +874,12 @@ public:
     });
     listen<Imu>(startupParam("topics.imu", std::string("/imu/data")), rclcpp::SensorDataQoS().keep_last(512),
                 [this](Imu::ConstSharedPtr m) {
-                  receive(4);
                   if (m->header.frame_id == imu_frame) {
                     accepted(4);
                     enqueue<Imu>(m, 0);
                   } else
                     reject(4, "unexpected frame " + m->header.frame_id);
-                });
+                }, 4);
     std::array<std::string, 4> topics = {"/sensors/stereo/left",
                                          "/sensors/stereo/right",
                                          "/sensors/mono", "/sensors/tof"};
@@ -761,14 +908,13 @@ public:
           });
       listen<Image>(image_topic, sensor,
                     [this, i](Image::ConstSharedPtr m) {
-                      receive(i);
                       enqueue<Image>(m, i);
-                    });
+                    }, i);
     }
-    timer = create_wall_timer(std::chrono::milliseconds(3), [this]() {
-      drain();
-      log_summary();
-    });
+    RCLCPP_INFO(get_logger(),
+                "[COMPUTE] dedicated ingress/estimator threads; vision_threads=%d "
+                "opencv_threads=%d max_visual_lag=%.1fms",
+                cfg.vision_threads, cv::getNumThreads(), max_lag);
     RCLCPP_INFO(get_logger(),
                 "[START] RAVIRO window=%d features=%d reorder=%.0fms "
                 "accel_limit=%.2f gyro_limit=%.2f jump=%s log_period=%.1fs",
@@ -784,11 +930,19 @@ public:
                 "[START] Waiting for sensor images, required CameraInfo and stationary IMU%s. "
                 "Output: /raviro/odometry, /raviro/status",
                 extrinsic_source == "tf" ? " and static TF" : "");
+    worker = std::thread([this] { runWorker(); });
+  }
+  ~Node() override {
+    {
+      std::lock_guard<std::mutex> lock(ingress_mutex);
+      stop_worker = true;
+    }
+    ingress_cv.notify_one();
+    if (worker.joinable()) worker.join();
   }
 };
 } // namespace raviro
 int main(int argc, char **argv) {
-  cv::setNumThreads(1);
   rclcpp::init(argc, argv);
   try {
     rclcpp::spin(std::make_shared<raviro::Node>());

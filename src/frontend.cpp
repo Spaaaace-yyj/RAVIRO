@@ -1,4 +1,5 @@
 #include "raviro.hpp"
+#include "parallel.hpp"
 #include <algorithm>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
@@ -138,6 +139,19 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       }
     }
   }
+  // Left (including stereo association) and mono have independent track
+  // histories. The right-only fallback and all map/covariance updates remain
+  // ordered on the estimator thread. Merge finished tracks in camera order.
+  std::array<std::vector<Track>, 3> finished;
+  auto track = [&](int i) {
+    if (!usable[i].empty())
+      front[i].track(time, i, usable[i], i == 0 ? usable[1] : cv::Mat(),
+                     cfg.features, finished[i]);
+  };
+  const bool parallel_tracking = cfg.vision_threads > 1 &&
+                                 !usable[0].empty() && !usable[2].empty();
+  if (parallel_tracking)
+    parallelFor(2, cfg.vision_threads, [&](int job) { track(job * 2); });
   for (int i = 0; i < 3; i++) {
     auto &f = front[i];
     if (!usable[i].empty())
@@ -154,8 +168,10 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       f.last = usable[i].clone();
       f.stamp = time;
     } else if (!usable[i].empty()) {
-      f.track(time, i, usable[i], i == 0 ? usable[1] : cv::Mat(), cfg.features,
-              done);
+      if (!parallel_tracking || i == 1)
+        track(i);
+      for (auto &tr : finished[i])
+        done.push_back(std::move(tr));
     } else if (stats.blank[i] && !frames[i].empty()) {
       // Explicit obscuration: terminate the old track, do not bridge it.
       for (auto &tr : f.tracks)
