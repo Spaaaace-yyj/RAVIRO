@@ -148,6 +148,14 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     return;
   Estimate base = s;
   int n = s.P.rows();
+  // Only plane+clone columns are directly measured by structureless tracks.
+  // Keep the iterated pass in the ORIGINAL prior error coordinates and
+  // enforce the same four-dimensional gauge there before compression.
+  int gauge_dim = s.firstLandmark()-21;
+  M N;
+  if (cfg.gauge_consistency) {
+    N = base.gaugeBasis(base.x.p).middleRows(21,gauge_dim);
+  }
   D delta = D::Zero(n);
   int rows = 0;
   for (auto &tr : tracks)
@@ -220,6 +228,21 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
       }
+      if (pass && cfg.gauge_consistency) {
+        // Minimum-norm adjustment on the measured subspace only.
+        auto measured = J.middleCols(21,gauge_dim);
+        // Do not invent a direct measurement of an unused plane, jump,
+        // or clone just to satisfy the gauge constraint.
+        M support = N;
+        if (!on_plane) support.topRows(3).setZero();
+        const int first = s.firstPose()-21;
+        if (first>3) support.middleRows(3,first-3).setZero();
+        for (int j=first; j<gauge_dim; j+=6)
+          if (measured.middleCols(j,6).squaredNorm() == 0.)
+            support.middleRows(j,6).setZero();
+        const M plus = (support.transpose()*support).ldlt().solve(support.transpose());
+        measured -= (measured*support*plus).eval();
+      }
       result.valid = true;
     });
     for (size_t index = 0; index < tracks.size(); ++index) {
@@ -271,7 +294,12 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       s = base;
       return;
     }
-    delta = C * solve.solve(y.head(l));
+    // The score and update use the same gain. Bias attenuation must not
+    // shrink its covariance as though the full Kalman update were applied.
+    // The provisional iterate needs only a residual solve; do the
+    // full gain/covariance solve once, on the accepted final pass.
+    delta = C*solve.solve(y.head(l));
+    base.limitGyroBiasDelta(delta,cfg.visual_gyro_bias_gain);
     if (!delta.allFinite() || delta.head<3>().norm() > .55 ||
         delta.segment<3>(3).norm() > 1.5) {
       stats.visual_result = "correction rejected";
@@ -281,7 +309,9 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     }
     s = base;
     if (pass) {
-      s.P.noalias() -= C * solve.solve(C.transpose());
+      M KT = solve.solve(C.transpose());
+      s.P.noalias() -= C * KT;
+      base.limitGyroBiasGain(KT,S,cfg.visual_gyro_bias_gain,&s.P);
       s.P = ((s.P + s.P.transpose()) * .5).eval();
       stats.visual_tracks += current;
       stats.visual_stereo += now_stereo;
@@ -305,7 +335,9 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         stats.right += rt;
       }
     }
-    s.correct(delta);
+    // Pass 0 is a nominal linearization point, not a posterior. Its
+    // covariance is not used by factor(); keep the original prior.
+    s.correct(delta,pass!=0);
   }
 }
 } // namespace raviro

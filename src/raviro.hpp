@@ -34,6 +34,10 @@ struct Config {
   // active tracks against the persistent prior at every image.
   bool persistent_vision = false;
   bool visual_innovation_gate = false;
+  // P2.2: preserve the translation/world-yaw gauge in visual relinearization
+  // and covariance reset; conservative partial update of gyro bias.
+  bool gauge_consistency = false;
+  double visual_gyro_bias_gain = 1.;
   double track_update_sec = .12;
   int max_factor_tracks = 80;
   std::array<bool, 3> camera_enabled{true, true, true};
@@ -92,8 +96,15 @@ struct Estimate {
   void eraseBlock(int, int);
   Estimate();
   void propagate(double dt, const Config &);
-  void correct(const D &);
-  void update(const M &, const D &, double sigma);
+  bool gauge_consistency = false;
+  M gaugeBasis(const V &origin) const;
+  void correct(const D &, bool reset_covariance = true);
+  void limitGyroBiasDelta(D &delta, double gain) const;
+  // KT is the unconstrained optimal gain transpose on entry. For visual
+  // updates only, return a partial gain and add the exact Joseph excess
+  // covariance on top of the optimal posterior (if posterior != nullptr).
+  void limitGyroBiasGain(M &KT, const M &S, double gain, M *posterior) const;
+  void update(const M &, const D &, double sigma, double gyro_bias_gain = 1.);
   int updateImu(const V &gyro, const V &accel, const Config &);
   void clone(double);
   void pop();

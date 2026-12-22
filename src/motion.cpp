@@ -105,13 +105,49 @@ void Estimate::propagate(double h, const Config &c) {
   x.a = a_end;
   x.rot *= U;
 }
-void Estimate::correct(const D &dx) {
+// Four infinitesimal gauge transformations of a gravity-aligned local
+// odometer: global translations and rotation about world gravity. The
+// origin is held fixed across an update (changing it only changes the basis).
+M Estimate::gaugeBasis(const V &origin) const {
+  M N = M::Zero(P.rows(), 4);
+  const V z = V::UnitZ();
+  auto pose = [&](const Pose &p, int k) {
+    N.block<3,1>(k,3) = p.rot.transpose()*z;
+    N.block<3,3>(k+3,0).setIdentity();
+    N.block<3,1>(k+3,3) = z.cross(p.p-origin);
+  };
+  pose(x,0);
+  N.block<3,1>(6,3) = z.cross(x.v);
+  N.block<3,1>(9,3) = z.cross(x.a);
+  N.block<2,1>(21,3) = tangent(n).transpose()*z.cross(n);
+  N.block<1,3>(23,0) = -n.transpose();
+  N(23,3) = -z.cross(n).dot(origin);
+  if (jump.size()) {
+    N.block<3,1>(24,3) = z.cross(V(jump.head<3>()));
+    N.block<3,1>(27,3) = z.cross(V(jump.segment<3>(3)));
+  }
+  int k=firstPose();
+  for (const auto &p : poses) { pose(p,k); k+=6; }
+  for (const auto &lm : landmarks) {
+    N.block<3,3>(k,0).setIdentity();
+    N.block<3,1>(k,3) = z.cross(lm.p-origin);
+    k+=3;
+  }
+  return N;
+}
+void Estimate::correct(const D &dx, bool reset_covariance) {
+  const V origin = x.p;
+  M G;
+  const bool constrain = reset_covariance && gauge_consistency;
+  if (constrain) G = gaugeBasis(origin);
+
   auto rotate = [&](Pose &p, int k) {
     V u = dx.segment<3>(k);
     p.rot *= expSO3(u);
     p.p += dx.segment<3>(k + 3);
-    if (u.squaredNorm() > 1e-20) {
+    if (reset_covariance && u.squaredNorm() > 1e-20) {
       R J = jr(u);
+      if (constrain) G.middleRows(k,3) = (J*G.middleRows(k,3)).eval();
       P.middleRows(k, 3) = (J * P.middleRows(k, 3)).eval();
       P.middleCols(k, 3) = (P.middleCols(k, 3) * J.transpose()).eval();
     }
@@ -126,9 +162,12 @@ void Estimate::correct(const D &dx) {
     M B = tangent(n);
     V raw = n + B * dx.segment<2>(21);
     n = raw.normalized();
-    M J = tangent(n).transpose() * B / raw.norm();
-    P.middleRows(21, 2) = (J * P.middleRows(21, 2)).eval();
-    P.middleCols(21, 2) = (P.middleCols(21, 2) * J.transpose()).eval();
+    if (reset_covariance) {
+      M J = tangent(n).transpose() * B / raw.norm();
+      if (constrain) G.middleRows(21,2) = (J*G.middleRows(21,2)).eval();
+      P.middleRows(21, 2) = (J * P.middleRows(21, 2)).eval();
+      P.middleCols(21, 2) = (P.middleCols(21, 2) * J.transpose()).eval();
+    }
   }
   d += dx[23];
   if (jump.size())
@@ -142,8 +181,61 @@ void Estimate::correct(const D &dx) {
     lm.p += dx.segment<3>(k);
     k += 3;
   }
+  if (constrain) {
+    // The ordinary additive/right-SO(3) reset transports G=J*N_old,
+    // not exactly N_new. Apply the minimum Frobenius-norm rank-four
+    // correction A=I+(N_new-G)*G^+ so A*G=N_new.
+    // This is an observability-constrained reset, not full FEJ.
+    const M E = gaugeBasis(origin)-G;
+    const Eigen::Matrix4d gram = G.transpose()*G;
+    if (E.leftCols(3).isZero(0.)) {
+      // Pure stereo / unchanged plane: translations are already transported
+      // exactly. Only the yaw column differs. A is rank one, so apply its
+      // covariance congruence as one symmetric rank-two update, not three
+      // dense matrix products per landmark observation.
+      const D u = E.col(3);
+      const D b = G*gram.ldlt().solve(Eigen::Vector4d::Unit(3));
+      D v = P*b;
+      v += .5*b.dot(v)*u;
+      P.selfadjointView<Eigen::Lower>().rankUpdate(u,v);
+      for (int j=0; j<P.cols(); ++j)
+        P.col(j).head(j) = P.row(j).head(j).transpose();
+    } else {
+      // The changing plane normal also changes the translation gauge.
+      const M B = gram.ldlt().solve(G.transpose());
+      const M C = P*B.transpose();
+      P.noalias() += E*C.transpose();
+      P.noalias() += C*E.transpose();
+      P.noalias() += E*(B*C)*E.transpose();
+      P = ((P+P.transpose())*.5).eval();
+    }
+  }
 }
-void Estimate::update(const M &H, const D &innovation, double sigma) {
+void Estimate::limitGyroBiasDelta(D &delta, double gain) const {
+  if (gain == 1.) return;
+  const V diff = (gain-1.)*delta.segment<3>(15);
+  delta.segment<3>(15) += diff;
+  if ((input_mask&7)==7) delta.segment<3>(12) -= diff;
+}
+void Estimate::limitGyroBiasGain(M &KT, const M &S, double gain, M *posterior) const {
+  if (gain == 1.) return;
+  const M E = (gain-1.)*KT.middleCols(15,3);
+  KT.middleCols(15,3) += E;
+  // In a healthy gyro group, w+bg is the latest measured input.
+  // Preserve the sum of gains, including their covariance cross-blocks.
+  const bool input = (input_mask & 7) == 7;
+  if (input) KT.middleCols(12,3) -= E;
+  if (posterior) {
+    const R Q = E.transpose()*S*E;
+    posterior->block<3,3>(15,15) += Q;
+    if (input) {
+      posterior->block<3,3>(12,12) += Q;
+      posterior->block<3,3>(12,15) -= Q;
+      posterior->block<3,3>(15,12) -= Q;
+    }
+  }
+}
+void Estimate::update(const M &H, const D &innovation, double sigma, double gyro_bias_gain) {
   if (!H.rows())
     return;
   M C = P * H.transpose(), S = H * C;
@@ -153,9 +245,12 @@ void Estimate::update(const M &H, const D &innovation, double sigma) {
     return;
   M KT = solver.solve(C.transpose());
   D dx = KT.transpose() * innovation;
+  limitGyroBiasDelta(dx,gyro_bias_gain);
   if (!dx.allFinite())
     return;
   P.noalias() -= C * KT;
+  // P(K')=P(K)+(K'-K)S(K'-K)^T, exact Joseph-form covariance.
+  limitGyroBiasGain(KT,S,gyro_bias_gain,&P);
   P = ((P + P.transpose()) * .5).eval();
   correct(dx);
 }
@@ -302,6 +397,7 @@ Estimator::Estimator(Config c) : cfg(c) {
   if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
         cfg.angular > 0 && cfg.pixel_sigma > 0 &&
         cfg.gyro_sigma > 0 && cfg.accel_sigma > 0 &&
+        cfg.visual_gyro_bias_gain >= 0. && cfg.visual_gyro_bias_gain <= 1. &&
         cfg.init_duration >= .15 && cfg.init_duration <= 5. && cfg.window >= 3 &&
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
@@ -314,6 +410,7 @@ Estimator::Estimator(Config c) : cfg(c) {
   if (!cfg.stereo_enabled() && !cfg.tof_enabled)
     throw std::invalid_argument(
         "metric initialization requires stereo or a co-visible camera and ToF");
+  prior.gauge_consistency = output.gauge_consistency = cfg.gauge_consistency;
   if (!cfg.tof_enabled)
     stats.tof_result = "disabled";
 }

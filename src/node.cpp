@@ -717,6 +717,8 @@ class Node : public rclcpp::Node {
         << " late_imu=" << late_by_stream[4]
         << " visual_dp=" << s.visual_dp << " visual_dv=" << s.visual_dv
         << " visual_dr=" << s.visual_dr
+        << " gauge_consistency=" << f.cfg.gauge_consistency
+        << " gyro_bias_gain=" << f.cfg.visual_gyro_bias_gain
         << " imu_input_mask=" << f.output.input_mask
         << " bg_x=" << f.output.x.bg.x() << " bg_y=" << f.output.x.bg.y()
         << " bg_z=" << f.output.x.bg.z()
@@ -915,6 +917,8 @@ public:
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
     cfg.persistent_vision = startupParam("vision.persistent_updates", false);
     cfg.visual_innovation_gate = startupParam("vision.innovation_gate", false);
+    cfg.gauge_consistency = startupParam("vision.gauge_consistency", false);
+    cfg.visual_gyro_bias_gain = startupParam("vision.gyro_bias_gain", 1.);
     cfg.track_update_sec = startupParam("vision.track_update_sec", .12);
     cfg.max_factor_tracks = startupParam("vision.max_factor_tracks", 80);
     fast_enabled = startupParam("compute.fast_prediction", false);
@@ -1077,6 +1081,9 @@ public:
                 "[COMPUTE] dedicated ingress/estimator threads; vision_threads=%d "
                 "opencv_threads=%d max_visual_lag=%.1fms",
                 cfg.vision_threads, cv::getNumThreads(), max_lag);
+    RCLCPP_INFO(get_logger(),
+                "[START] hybrid_input=%d gauge_consistency=%d gyro_bias_gain=%.3f",
+                int(cfg.hybrid_imu), int(cfg.gauge_consistency), cfg.visual_gyro_bias_gain);
     RCLCPP_INFO(get_logger(),
                 "[START] RAVIRO window=%d features=%d reorder=%.0fms "
                 "accel_limit=%.2f gyro_limit=%.2f jump=%s log_period=%.1fs",

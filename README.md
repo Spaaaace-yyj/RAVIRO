@@ -348,3 +348,69 @@ FEJ 完整一致性、真实高速碰撞、长期地图/回环和 A7Z 并发性�
 - OpenVINS IMU propagation: https://docs.openvins.com/propagation.html
 - OpenVINS FEJ: https://docs.openvins.com/fej.html
 - Point-LIO: https://doi.org/10.1002/aisy.202200459
+
+## P2.2 航向一致性与零偏更新保护（实验）
+
+P2.1 实测同一输入包健康 IMU 模式的第二次回归航向误差仍约 21°，
+对照 VINS-Fusion 约 0.7°。运动过程中 bg_z 曾到 -0.0134 rad/s，
+停止后零偏恢复但累计转角未恢复。此为输出日志中的相关性，不是
+已确定的根因；仍需用原始图像检验外参、时差和特征匹配。
+
+本阶段保持 P2.1 的标定、特征数、窗口、IMU 模型、传感器开关和
+计算配置，独立引入两个开关：
+
+- `vision.gauge_consistency`：重线性化的结构消元视觉 Jacobian
+  约束在同一先验的三维平移和世界重力轴旋转零空间中。只在该
+  轨迹实际测量的列上投影，不给未使用的克隆/平面/跳变增加观测。
+  误差重置使用秩四的最小修正，使旧线性化的 gauge 方向映射到
+  新状态；适用于姿态、速度、加速度、平面、克隆、路标和跳变。
+  固定平面时平移 gauge 已精确保持，使用等价的对称秩二协方差更新
+  （只修正 yaw 方向），减少每次路标观测的额外开销。
+  这是实验性的 observability-constrained reset，而非实现了完整 FEJ，
+  也不是绝对 yaw 观测或回环。视觉的第一轮迭代仅更新名义状态，
+  不再进行随后会丢弃的协方差重置；最终轮才执行协方差更新。
+- `vision.gyro_bias_gain`：只对视觉 MSCKF 和路标更新的陀螺零偏
+  增益进行部分更新。不把减小的增益错误地当作完整后验，使用
+  精确 Joseph 等价式 P(K')=P(K)+(K'-K)S(K'-K)^T。
+  健康陀螺组同步修正角速度的增益以维持 w+bg 的输入关系；
+  削顶时不限制独立角速度增益。不冻结零偏、不添加假航向观测、
+  不用已知起点修正结果。1.0 为默认完整更新；0.25 仅作为实测可选消融，避免在实际零偏变化时过度限制学习。
+
+参考 OpenVINS FEJ (https://docs.openvins.com/fej.html) 以及 Huang
+等的可观测性约束 EKF (https://www.cs.cmu.edu/~kaess/pub/Huang14icra.html)。
+测试 `yaw_consistency_p22` 包含 gauge reset、增益与完整 Joseph
+协方差等价、健康输入关系及前视双目三维房间两圈合成回放。
+该场景不是用户实测录包，也不能验证真实冲击中的传感器失效。
+
+### 启动与对照
+
+```bash
+# 默认 P2.2，健康 IMU + gauge + 完整 gyro bias gain
+ros2 launch raviro raviro.launch.py config:=$(ros2 pkg prefix --share raviro)/config/rm_flying_robot_p22.yaml
+
+# 附加零偏部分更新，隔离零偏保护项；先停止前一个节点
+ros2 run raviro raviro_node --ros-args \
+  --params-file "$(ros2 pkg prefix --share raviro)/config/rm_flying_robot_p22.yaml" \
+  -p vision.gyro_bias_gain:=0.25
+
+# 同一代码恢复 P2.1 模型供控制变量对照（两个新开关关闭）
+ros2 run raviro raviro_node --ros-args \
+  --params-file "$(ros2 pkg prefix --share raviro)/config/rm_flying_robot_p21.yaml"
+```
+
+启动日志和 /raviro/status 标记 gauge_consistency、gyro_bias_gain，
+imu_input_mask=63 表示健康 IMU 双组输入。建议同一原始输入包 1x
+分别跑三组，重复记录初始、每圈末和最终静止窗口的 XY/XYZ、yaw、
+bg_z、视觉增益修正、TRACKING/LOST、fast 输出年龄与最长间隔、
+CPU（逐线程）和 RSS。不要将 yaw 漂移改善误认为绝对定向，
+也不要在实机回放和冲击测试验收前接入飞控。A7Z 预算需在规划器
+同时运行时测量，不能用 x86 合成测试替代。
+
+本地 x86 单线程 C++ 合成房间测试（320x240 双目 25 Hz、IMU 200 Hz，
+持续 22 s、含缓慢变化的真实陀螺零偏；不含 ROS、A7Z 或规划器）：
+P2.1 对照最终相对 yaw 7.36°，最大 7.36°，回归位置 0.464 m；
+P2.2 默认一致性修正最终 -0.24°，最大 1.96°，回归位置 0.364 m；
+两组均 526 个有效视觉帧、0 个 LOST 帧。本地单次视觉更新 P95
+约 23 ms（含后端、不含图像渲染），但受主机负载影响，不能用作 A7Z 性能承诺。
+额外将零偏增益降至 0.25 在缓慢变化零偏的合成场景反而增加误差，
+因此默认保留完整零偏学习。实物同包复测前不声称达到 VINS-Fusion。
