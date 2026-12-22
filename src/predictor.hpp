@@ -14,6 +14,8 @@ struct PredictionAnchor {
   State state;
   M covariance;
   bool valid = false;
+  int input_mask = 0;
+  double input_age = 0.;
 };
 
 // Owned by the ingress/executor thread, not the visual worker. A delayed
@@ -84,6 +86,8 @@ public:
       if (valid) {
         estimate = Estimate();
         estimate.x = a.state;
+        estimate.input_mask = a.input_mask;
+        estimate.input_age = a.input_age;
         estimate.P.topLeftCorner(21,21) = a.covariance;
         stamp = a.stamp;
         for (const auto &sample : history) {

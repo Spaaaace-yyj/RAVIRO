@@ -35,6 +35,11 @@ Estimate::Estimate() {
 }
 void Estimate::propagate(double h, const Config &c) {
   const R I = R::Identity();
+  // Do not claim input-conditioned precision across a missing IMU interval.
+  if (c.hybrid_imu && input_age >= .025) input_mask = 0;
+  input_age += h;
+  const double jerk = input_mask == 63 ? 0. : c.jerk;
+  const double angular = (input_mask & 7) == 7 ? 0. : c.angular;
   V phi = x.w * h;
   R U = expSO3(phi);
   Eigen::Matrix<double, 21, 21> F = Eigen::Matrix<double, 21, 21>::Identity(), Q = Eigen::Matrix<double, 21, 21>::Zero();
@@ -43,28 +48,61 @@ void Estimate::propagate(double h, const Config &c) {
   F.block<3, 3>(3, 6) = h * I;
   F.block<3, 3>(3, 9) = .5 * h * h * I;
   F.block<3, 3>(6, 9) = h * I;
-  R q;
-  q << pow(h, 5) / 20, pow(h, 4) / 8, pow(h, 3) / 6, pow(h, 4) / 8,
-      pow(h, 3) / 3, h * h / 2, pow(h, 3) / 6, h * h / 2, h;
-  for (int i = 0; i < 3; i++)
-    for (int j = 0; j < 3; j++)
-      Q.block<3, 3>(3 + 3 * i, 3 + 3 * j) = c.jerk * c.jerk * q(i, j) * I;
+  V a_mid = x.a, a_end = x.a;
+  if (c.hybrid_imu && input_mask == 63) {
+    // Hold the measured body specific force over this short IMU interval,
+    // integrating translation at the midpoint attitude. Unlike a frozen
+    // world acceleration, this respects gravity and rotating body axes.
+    const V gravity = 9.81 * V::UnitZ();
+    const V f = x.rot.transpose() * (x.a + gravity);
+    auto linearize = [&](double dt, V &acc, R &Jtheta, R &Ja, R &Jw) {
+      const V ph = dt*x.w;
+      const R A = expSO3(ph);
+      acc = x.rot*A*f - gravity;
+      Jtheta = x.rot * (A*skew(f) - skew(A*f));
+      Ja = x.rot*A*x.rot.transpose();
+      Jw = -dt*x.rot*A*skew(f)*jr(ph);
+    };
+    R Jt, Ja, Jw;
+    linearize(.5*h, a_mid, Jt, Ja, Jw);
+    F.block<3,3>(3,0) = .5*h*h*Jt;
+    F.block<3,3>(3,9) = .5*h*h*Ja;
+    F.block<3,3>(3,12) = .5*h*h*Jw;
+    F.block<3,3>(6,0) = h*Jt;
+    F.block<3,3>(6,9) = h*Ja;
+    F.block<3,3>(6,12) = h*Jw;
+    linearize(h, a_end, Jt, Ja, Jw);
+    F.block<3,3>(9,0) = Jt;
+    F.block<3,3>(9,9) = Ja;
+    F.block<3,3>(9,12) = Jw;
+  }
+  if (jerk > 0.) {
+    R q;
+    q << pow(h, 5) / 20, pow(h, 4) / 8, pow(h, 3) / 6, pow(h, 4) / 8,
+        pow(h, 3) / 3, h * h / 2, pow(h, 3) / 6, h * h / 2, h;
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++)
+        Q.block<3, 3>(3 + 3 * i, 3 + 3 * j) = jerk * jerk * q(i, j) * I;
+  }
   // Gauss-Legendre quadrature for frozen non-zero angular rate.
-  for (double u : {.5 - std::sqrt(1. / 12), .5 + std::sqrt(1. / 12)}) {
-    R A = h * u * jr(u * phi);
-    double w = h * .5 * c.angular * c.angular;
-    Q.block<3, 3>(0, 0) += w * A * A.transpose();
-    Q.block<3, 3>(0, 12) += w * A;
-    Q.block<3, 3>(12, 0) += w * A.transpose();
-    Q.block<3, 3>(12, 12) += w * I;
+  if (angular > 0.) {
+    for (double u : {.5 - std::sqrt(1. / 12), .5 + std::sqrt(1. / 12)}) {
+      R A = h * u * jr(u * phi);
+      double w = h * .5 * angular * angular;
+      Q.block<3, 3>(0, 0) += w * A * A.transpose();
+      Q.block<3, 3>(0, 12) += w * A;
+      Q.block<3, 3>(12, 0) += w * A.transpose();
+      Q.block<3, 3>(12, 12) += w * I;
+    }
   }
   Q.block<3, 3>(15, 15) = 1e-8 * h * I;
   Q.block<3, 3>(18, 18) = 1e-5 * h * I;
   P.topRows(21) = (F * P.topRows(21)).eval();
   P.leftCols(21) = (P.leftCols(21) * F.transpose()).eval();
   P.topLeftCorner(21, 21) += Q;
-  x.p += h * x.v + .5 * h * h * x.a;
-  x.v += h * x.a;
+  x.p += h * x.v + .5 * h * h * a_mid;
+  x.v += h * a_mid;
+  x.a = a_end;
   x.rot *= U;
 }
 void Estimate::correct(const D &dx) {
@@ -122,18 +160,64 @@ void Estimate::update(const M &H, const D &innovation, double sigma) {
   correct(dx);
 }
 int Estimate::updateImu(const V &g, const V &a, const Config &cfg) {
+  // In the healthy group, replace the old rate with the current input
+  // minus bias. This is a stochastic state transformation, not an EKF
+  // measurement of the old rate. Preserve pose/bias/clone correlations and
+  // add independent sample noise exactly once. No double fusion.
+  int healthy = 0;
+  for (int i = 0; i < 6; ++i) {
+    const double val = i < 3 ? g[i] : a[i-3];
+    if (std::isfinite(val) &&
+        std::abs(val) < .995 * (i < 3 ? cfg.gyro_limit : cfg.accel_limit))
+      healthy |= 1 << i;
+  }
+  if (cfg.hybrid_imu) {
+    const int next = ((healthy & 7) == 7 ? 7 : 0) |
+                     ((healthy & 56) == 56 ? 56 : 0);
+    // At a healthy-to-clipped transition, release the previously precise
+    // input rate BEFORE evaluating the still-valid axes as measurements.
+    if ((input_mask & 7) && !(next & 7))
+      P.diagonal().segment<3>(12).array() += cfg.angular * cfg.angular * .005;
+    if ((input_mask & 56) && !(next & 56))
+      P.diagonal().segment<3>(9).array() += cfg.jerk * cfg.jerk * .005;
+    auto replace = [&](int row, const Eigen::Matrix<double,3,21> &J,
+                       double sigma) {
+      // Transform only affected rows/columns, including all cross terms.
+      // Evaluate both products before assigning into aliases.
+      P.middleRows(row, 3) = (J * P.topRows(21)).eval();
+      P.middleCols(row, 3) = (P.leftCols(21) * J.transpose()).eval();
+      P.block<3,3>(row,row).diagonal().array() += sigma*sigma;
+    };
+    if (next & 7) {
+      Eigen::Matrix<double,3,21> J = Eigen::Matrix<double,3,21>::Zero();
+      J.block<3,3>(0,15) = -R::Identity();
+      replace(12, J, cfg.gyro_sigma);
+      x.w = g - x.bg;
+    }
+    if (next & 56) {
+      const V f = a - x.ba;
+      Eigen::Matrix<double,3,21> J = Eigen::Matrix<double,3,21>::Zero();
+      J.block<3,3>(0,0) = -x.rot * skew(f);
+      J.block<3,3>(0,18) = -x.rot;
+      replace(9, J, cfg.accel_sigma);
+      x.a = x.rot * f - 9.81 * V::UnitZ();
+    }
+    input_mask = next;
+    input_age = 0.;
+  }
   // IMU observes only the 21-dimensional body. Avoid dense work on zero
   // Jacobian columns; retain every covariance cross-correlation.
   Eigen::Matrix<double, 6, 21> H = Eigen::Matrix<double, 6, 21>::Zero();
   Eigen::Matrix<double, 6, 1> z;
   const V f = x.rot.transpose() * (x.a + 9.81 * V::UnitZ());
-  int k = 0, mask = 0;
+  int k = 0, mask = input_mask;
   for (int i = 0; i < 6; ++i) {
     const int j = i % 3;
     const double val = i < 3 ? g[j] : a[j];
     if (!std::isfinite(val) ||
         std::abs(val) >= .995 * (i < 3 ? cfg.gyro_limit : cfg.accel_limit))
       continue;
+    if (input_mask & (1 << i)) continue;
     mask |= 1 << i;
     if (i < 3) {
       H(k, 12+j) = H(k, 15+j) = 1;
@@ -144,7 +228,7 @@ int Estimate::updateImu(const V &g, const V &a, const Config &cfg) {
       H(k, 18+j) = 1;
       z(k) = val - f[j] - x.ba[j];
     }
-    const double sigma = i < 3 ? .008 : .12;
+    const double sigma = i < 3 ? cfg.gyro_sigma : cfg.accel_sigma;
     H.row(k) /= sigma;
     z(k++) /= sigma;
   }
@@ -216,7 +300,9 @@ void Estimate::eraseLandmark(size_t i) {
 }
 Estimator::Estimator(Config c) : cfg(c) {
   if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
-        cfg.angular > 0 && cfg.pixel_sigma > 0 && cfg.window >= 3 &&
+        cfg.angular > 0 && cfg.pixel_sigma > 0 &&
+        cfg.gyro_sigma > 0 && cfg.accel_sigma > 0 &&
+        cfg.init_duration >= .15 && cfg.init_duration <= 5. && cfg.window >= 3 &&
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
         cfg.track_update_sec >= .06 && cfg.track_update_sec <= .32 &&
@@ -231,7 +317,7 @@ Estimator::Estimator(Config c) : cfg(c) {
   if (!cfg.tof_enabled)
     stats.tof_result = "disabled";
 }
-void Estimator::advance(double stamp) {
+void Estimator::advance(double stamp, bool before_imu) {
   if (t < 0)
     t = stamp;
   if (stamp < t || stamp - t > 1.)
@@ -244,6 +330,9 @@ void Estimator::advance(double stamp) {
     dt -= h;
   }
   t = stamp;
+  // The next IMU update synchronizes output anyway. Avoid copying the
+  // complete clone/landmark covariance twice per sample in persistent mode.
+  if (cfg.persistent_vision && before_imu && !prior.jump.size()) return;
   if (cfg.persistent_vision) output = prior;
   decide();
 }
@@ -267,7 +356,7 @@ void Estimator::imu(double time, const V &g, const V &a) {
     gw += g;
     init++;
     stats.init_samples = init;
-    if (init < 20 || time - start < .15)
+    if (init < 20 || time - start < cfg.init_duration)
       return;
     prior.x.rot =
         Eigen::Quaterniond::FromTwoVectors(ga, V::UnitZ()).toRotationMatrix();
@@ -276,7 +365,7 @@ void Estimator::imu(double time, const V &g, const V &a) {
     ready = true;
     t = time;
   }
-  advance(time);
+  advance(time, true);
   stats.mask = 0;
   bool clipped = false;
   for (int i = 0; i < 3; i++)
@@ -288,7 +377,7 @@ void Estimator::imu(double time, const V &g, const V &a) {
     stats.event = time;
     stats.score = 0;
     prior.propose();
-    output.propose();
+    if (!cfg.persistent_vision) output.propose();
   }
   // During contact even a healthy accelerometer axis can carry a short
   // pulse. Let it reset at the next sample rather than fitting the pulse

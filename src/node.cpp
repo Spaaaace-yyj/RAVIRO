@@ -717,6 +717,25 @@ class Node : public rclcpp::Node {
         << " late_imu=" << late_by_stream[4]
         << " visual_dp=" << s.visual_dp << " visual_dv=" << s.visual_dv
         << " visual_dr=" << s.visual_dr
+        << " imu_input_mask=" << f.output.input_mask
+        << " bg_x=" << f.output.x.bg.x() << " bg_y=" << f.output.x.bg.y()
+        << " bg_z=" << f.output.x.bg.z()
+        << " ba_x=" << f.output.x.ba.x() << " ba_y=" << f.output.x.ba.y()
+        << " ba_z=" << f.output.x.ba.z()
+        << " w_x=" << f.output.x.w.x() << " w_y=" << f.output.x.w.y()
+        << " w_z=" << f.output.x.w.z()
+        << " a_x=" << f.output.x.a.x() << " a_y=" << f.output.x.a.y()
+        << " a_z=" << f.output.x.a.z()
+        << " visual_dtheta_x=" << s.visual_dtheta.x()
+        << " visual_dtheta_y=" << s.visual_dtheta.y()
+        << " visual_dtheta_z=" << s.visual_dtheta.z()
+        << " visual_dbg_x=" << s.visual_delta_bg.x()
+        << " visual_dbg_y=" << s.visual_delta_bg.y()
+        << " visual_dbg_z=" << s.visual_delta_bg.z()
+        << " visual_dba_x=" << s.visual_delta_ba.x()
+        << " visual_dba_y=" << s.visual_delta_ba.y()
+        << " visual_dba_z=" << s.visual_delta_ba.z()
+        << " geometry_rejected=" << s.geometry_rejected
         << " innovation_rejected=" << s.innovation_rejected
         << " correction_rejected=" << s.correction_rejected
         << " track_ms=" << s.tracking_ms << " factor_ms=" << s.factor_ms
@@ -828,6 +847,8 @@ class Node : public rclcpp::Node {
               std::abs(filter.t-stamp*1e-9) < 1e-6;
     if (a.valid) {
       a.state = filter.output.x;
+      a.input_mask = filter.output.input_mask;
+      a.input_age = filter.output.input_age;
       a.covariance = filter.output.P.topLeftCorner(21,21);
     }
     std::lock_guard<std::mutex> guard(prediction_mutex);
@@ -885,6 +906,10 @@ public:
         declare_parameter("landmarks_per_camera", cfg.landmarks_per_camera);
     publish_prediction = declare_parameter("publish_prediction", false);
     cfg.jump = declare_parameter("jump", true);
+    cfg.hybrid_imu = startupParam("imu.hybrid_input", false);
+    cfg.gyro_sigma = startupParam("imu.gyro_sigma", .008);
+    cfg.accel_sigma = startupParam("imu.accel_sigma", .12);
+    cfg.init_duration = startupParam("imu.init_duration", .15);
     cfg.jerk = declare_parameter("jerk", cfg.jerk);
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);

@@ -27,12 +27,12 @@ static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
             q[i].y < b[0].rows - 4;
   return ok;
 }
-void Frontend::track(double time, int id, const cv::Mat &img,
-                     const cv::Mat &right, int limit,
+void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
+                     const std::vector<cv::Mat> &right_pyramid, int limit,
                      std::vector<Track> &done) {
-  if (img.empty())
+  if (current_pyramid.empty())
     return;
-  auto current_pyramid = pyramid(img);
+  const auto &img = current_pyramid[0];
   Points p, q;
   std::vector<Track> good;
   cv::Mat mask(img.size(), CV_8U, cv::Scalar(255));
@@ -68,18 +68,18 @@ void Frontend::track(double time, int id, const cv::Mat &img,
       tracks.push_back(std::move(tr));
     }
   }
-  if (!tracks.empty() && !right.empty() && right.size() == img.size()) {
+  if (!tracks.empty() && !right_pyramid.empty() && right_pyramid[0].size() == img.size()) {
     p.clear();
     for (auto &tr : tracks)
       p.push_back(tr.back().pixel);
-    auto ok = flow(current_pyramid, pyramid(right), p, q);
+    auto ok = flow(current_pyramid, right_pyramid, p, q);
     for (size_t i = 0; i < p.size(); i++)
       if (ok[i] && std::abs(p[i].y - q[i].y) < .9 && p[i].x - q[i].x > .65 &&
           p[i].x - q[i].x < .35 * img.cols)
         tracks[i].push_back({time, 1, q[i]});
   }
   last = current_pyramid[0];
-  last_pyramid = std::move(current_pyramid);
+  last_pyramid = current_pyramid;
   stamp = time;
 }
 void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
@@ -165,10 +165,23 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   // Left (including stereo association) and mono have independent track
   // histories. The right-only fallback and all map/covariance updates remain
   // ordered on the estimator thread. Merge finished tracks in camera order.
+  // Pyramids and gradients for each eye are independent; prepare both in
+  // parallel even when the third camera is disabled. The stereo association
+  // still follows temporal tracking, and the fallback reuses the right pyramid.
+  std::array<std::vector<cv::Mat>, 3> pyramids;
+  const std::vector<cv::Mat> empty_pyramid;
+  std::array<int, 3> active_cameras{};
+  int live_cameras = 0;
+  for (int i=0; i<3; ++i)
+    if (!usable[i].empty()) active_cameras[live_cameras++] = i;
+  parallelFor(live_cameras, cfg.vision_threads, [&](int job) {
+    const int i = active_cameras[job];
+    pyramids[i] = pyramid(usable[i]);
+  });
   std::array<std::vector<Track>, 3> finished;
   auto track = [&](int i) {
     if (!usable[i].empty())
-      front[i].track(time, i, usable[i], i == 0 ? usable[1] : cv::Mat(),
+      front[i].track(time, i, pyramids[i], i == 0 ? pyramids[1] : empty_pyramid,
                      cfg.features, finished[i]);
   };
   const bool parallel_tracking = cfg.vision_threads > 1 &&
@@ -188,8 +201,8 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       for (auto &tr : f.tracks)
         done.push_back(std::move(tr));
       f.tracks.clear();
-      f.last = usable[i].clone();
-      f.last_pyramid.clear();
+      f.last = pyramids[i][0];
+      f.last_pyramid = pyramids[i];
       f.stamp = time;
     } else if (!usable[i].empty()) {
       if (!parallel_tracking || i == 1)
@@ -314,7 +327,11 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   stats.factor_ms = elapsed_ms();
   stats.visual_dp = (output.x.p-before.p).norm();
   stats.visual_dv = (output.x.v-before.v).norm();
-  stats.visual_dr = Eigen::AngleAxisd(before.rot.transpose()*output.x.rot).angle();
+  const Eigen::AngleAxisd delta_rot(before.rot.transpose()*output.x.rot);
+  stats.visual_dr = delta_rot.angle();
+  stats.visual_dtheta = delta_rot.axis() * delta_rot.angle();
+  stats.visual_delta_bg = output.x.bg-before.bg;
+  stats.visual_delta_ba = output.x.ba-before.ba;
   // Planned non-stereo configurations can initialize from the existing
   // metric plane+visual factor, not from a range reading alone. Require
   // repeated successful current-time updates with fresh co-visible ranges.

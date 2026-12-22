@@ -41,7 +41,8 @@ def stamp(message, frame, t):
 def run_case(node, mode):
     stereo = mode.startswith("stereo")
     yaml_intrinsics = mode.startswith("stereo_yaml")
-    p2 = mode.endswith("_p2")
+    p2 = mode.endswith(("_p2", "_p21"))
+    p21 = mode.endswith("_p21")
     enabled = ("left", "right") if stereo else ("mono", "tof")
     params = {
         "use_sim_time": False, "publish_tf": False, "publish_prediction": False,
@@ -57,6 +58,8 @@ def run_case(node, mode):
                        "compute.max_visual_lag_ms": 100.,
                        "vision.persistent_updates": True,
                        "vision.innovation_gate": True})
+    if p21:
+        params["imu.hybrid_input"] = True
     for label in ("left", "right", "mono", "tof"):
         params["enable." + label] = label in enabled
         params["frames." + label] = "test_" + label
@@ -188,6 +191,8 @@ def run_case(node, mode):
                                for s in status if "async_pairs=" in s)
                 assert len(odom) > 10, f"only {len(odom)} odometry messages"
                 assert all(math.isfinite(m.pose.pose.position.z) for m in odom)
+                if p21:
+                    assert any("imu_input_mask=63" in s for s in status)
                 if p2:
                     assert len(fast) > 10, "fast prediction never initialized"
                     actual = [(m.header.stamp.sec,m.header.stamp.nanosec) for m in fast]
@@ -225,6 +230,7 @@ if __name__ == "__main__":
         run_case(node, "stereo")
         run_case(node, "stereo_yaml")
         run_case(node, "stereo_yaml_p2")
+        run_case(node, "stereo_yaml_p21")
         run_case(node, "plane")
     finally:
         node.destroy_node()

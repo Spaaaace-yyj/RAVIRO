@@ -166,7 +166,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     struct Result {
       M J;
       D r;
-      bool stereo = false, on_plane = false, valid = false;
+      bool stereo = false, on_plane = false, valid = false, geometry_failed = false;
     };
     std::vector<Result> results(tracks.size());
     // Both iterated passes linearize at one immutable state snapshot.
@@ -187,6 +187,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           !(on_plane &&
             factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma, false,
                    cfg.visual_innovation_gate ? 6. : 15.))) {
+        if (!pass) result.geometry_failed = true;
         if (!pass && cfg.visual_innovation_gate) accepted[index] = 0;
         return;
       }
@@ -224,7 +225,8 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     for (size_t index = 0; index < tracks.size(); ++index) {
       const auto &tr = tracks[index];
       const auto &result = results[index];
-      if (!pass && !accepted[index]) ++stats.innovation_rejected;
+      if (!pass && result.geometry_failed) ++stats.geometry_rejected;
+      else if (!pass && !accepted[index]) ++stats.innovation_rejected;
       if (!result.valid) continue;
       const auto &J = result.J;
       const auto &r = result.r;

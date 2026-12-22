@@ -25,6 +25,11 @@ struct Config {
   int features = 70, window = 8, landmarks_per_camera = 8;
   int vision_threads = 1; // independent tracking/factor jobs; 1 = serial
   bool jump = true;
+  // Healthy IMU as kinematic input; clipped groups revert to the
+  // extended-state measurement model. Default false preserves P2 behavior.
+  bool hybrid_imu = false;
+  double gyro_sigma = .008, accel_sigma = .12; // per-sample std, not density
+  double init_duration = .15;
   // Opt-in P2 mode: retire/consume tracks once instead of refitting provisional
   // active tracks against the persistent prior at every image.
   bool persistent_vision = false;
@@ -53,8 +58,8 @@ struct Frontend {
   std::vector<Track> tracks;
   double stamp = -1;
   uint64_t next_id = 0;
-  void track(double, int, const cv::Mat &, const cv::Mat &, int,
-             std::vector<Track> &);
+  void track(double, int, const std::vector<cv::Mat> &,
+             const std::vector<cv::Mat> &, int, std::vector<Track> &);
 };
 struct Clone : Pose {
   double t;
@@ -66,6 +71,9 @@ struct Landmark {
 };
 struct Estimate {
   State x;
+  // Groups driven by the most recent healthy sample (7=gyro, 56=accel).
+  int input_mask = 0;
+  double input_age = 0.;
   D jump;
   int firstPose() const { return 24 + jump.size(); }
   void propose();
@@ -98,7 +106,10 @@ struct Stats {
   // Latest frame diagnostics; do not affect fusion or covariance.
   int init_samples = 0, init_resets = 0, tof_valid = 0, tof_inliers = 0;
   int visual_tracks = 0, visual_stereo = 0, visual_candidates = 0;
-  uint64_t innovation_rejected = 0, correction_rejected = 0;
+  uint64_t innovation_rejected = 0, geometry_rejected = 0,
+           correction_rejected = 0;
+  V visual_dtheta = V::Zero(), visual_delta_bg = V::Zero(),
+    visual_delta_ba = V::Zero();
   double tracking_ms = 0, map_ms = 0, factor_ms = 0;
   double visual_dp = 0, visual_dv = 0, visual_dr = 0;
   std::array<int, 3> features = {0, 0, 0};
@@ -134,7 +145,7 @@ private:
   double last_plane_init = -100;
   bool plane = false;
   double start = -1, last_init = -1;
-  void advance(double);
+  void advance(double, bool before_imu = false);
   void decide();
   void fuse(Estimate &, const std::vector<Track> &, bool);
   bool promote(const Track &);

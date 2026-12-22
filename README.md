@@ -280,3 +280,71 @@ python3 tools/benchmark_bag.py p2_result --start 5 8 --end 45 48 --json p2_resul
 新分支 baseline 也受共同的 IMU 稀疏运算和金字塔缓存优化影响。
 比较精度时用同一组窗口，比较实时性时保持 1x 播放和同样 A7Z 负载。
 不使用合成短轨迹的结果作为实飞验收，不将新预测输出直接切换至 PX4。
+
+## P2.1 健康 IMU 输入与饱和回退（实验）
+
+P2.1 针对实测中明显的航向漂移，不增加传感器、不改变标定，不覆盖 P2 配置。
+采用 VINS-Fusion / OpenVINS 的健康 IMU 运动学输入思路，以及 Point-LIO
+将可能饱和的 IMU 作为扩展运动状态观测的思路，但这里仍是 RAVIRO 的
+有界 EKF/MSCKF 后端（不是直接移植 VINS 的滑窗预积分优化，也不是 Point-LIO）。
+
+- 健康三轴陀螺仪：角速度 = 原始角速度 - 零偏；
+  健康三轴加速度计：世界加速度 = R(比力 - 零偏) - 重力。
+  将旧速率块按新 IMU 样本作随机状态变换，保留零偏、姿态、克隆和路标的交叉
+  协方差，加入一次样本噪声，不再把同一健康组作为旧速率的 EKF 观测。
+- 两组均健康时，短时间零阶保持机体系比力，使用中点姿态积分平移，
+  对状态转移雅可比做数值差分验证；不是需要未来样本的双端预积分。
+  健康陀螺组暂不叠加角速度随机游走；两组均健康时才关闭加速度随机游走，避免重复建模噪声。
+- 任一轴无效或接近量程时，该组三轴退出输入模式、放宽速率不确定性，
+  余下合法轴仍作观测，饱和轴不融合。另一健康组可继续作输入；
+  保留原有冲击候选、视觉/ToF 更新和状态健康逻辑。
+  IMU 输入超过 25 ms 未更新即恢复原过程噪声。
+- 后端锚点包含输入模式和样本年龄，快速预测用同一传播模型；削顶时
+  仍保守停止发布有效快速预测，收到新健康锚点后恢复。不能保证所有
+  传感器同时失效时仍正确定位，未验证以前不可直接接入飞控。
+- 左、右、第三相机的光流金字塔/梯度单独并行构建，右目回退复用当帧缓存，
+  保持每个像素只参加一次相应更新，不并行修改 EKF 后验。
+- /raviro/status 增加 imu_input_mask（7=陀螺输入，56=加速度输入，
+  63=全部，0=估计模式）、bg_x/y/z、ba_x/y/z、w_x/y/z、a_x/y/z，
+  带符号的 visual_dtheta_*（rad，右乘局部旋转）、visual_dbg_*、
+  visual_dba_*；geometry_rejected 与 innovation_rejected 分开统计
+  MSCKF 轨迹的几何/创新失败。仍保留其他 map_rejected 诊断。
+
+### 配置 / 消融
+
+在相同原始输入包、同一硬件、禁止 VINS-Fusion 独立回环修正、相同标定、
+相同初末静止窗口下，分别跑原 P2 提交、P2.1 健康 IMU 输入和下述
+P2.1 关闭混合模型（隔离运动模型的贡献）。P2.1 默认保持 P2 的特征数量、
+窗口、噪声参数和初始化时长；噪声标准差是暂定的每样本噪声，不是 Kalibr
+连续时间密度的直接值。
+
+```bash
+# 启用新模型，台架/隔离 ROS domain
+ros2 launch raviro raviro.launch.py config:=$(ros2 pkg prefix --share raviro)/config/rm_flying_robot_p21.yaml
+
+# 正常结束上一组进程后，关闭新模型，其余参数完全一致
+ros2 run raviro raviro_node --ros-args \
+  --params-file "$(ros2 pkg prefix --share raviro)/config/rm_flying_robot_p21.yaml" \
+  -p imu.hybrid_input:=false
+```
+
+两组都需录制 /raviro/odometry、/raviro/imu_propagate、/raviro/status、
+/raviro/prediction_status、/px4/imu。对比每次回归的 XY/XYZ、航向偏差、
+bg 漂移、视觉修正方向、有效视觉频率、相对 IMU 状态年龄、无效输出持续时间、
+逐线程 CPU 时间及总 CPU。无外部真值时不把轨迹回归误差声称为绝对 ATE。
+仅回放精度尚不能作为 A7Z 带规划器运行的验收。
+
+### 已验证与未验证
+
+新增 hybrid_imu_p21 CTest：完整状态协方差随机变换、传播雅可比数值差分、
+延迟 IMU 重放等价、削顶回退/恢复，以及有多轴转动、平移和噪声的
+两次闭合合成轨迹（含额外 30 ms 传感器削顶注入）。
+旧版测试仍覆盖原配置；core_test 同时检查新旧运动模型的并行一致性和
+可选传感器初始化。合成测试只是算法回归，不等同真实冲击或飞机闭环试验。
+FEJ 完整一致性、真实高速碰撞、长期地图/回环和 A7Z 并发性能仍需单独验证。
+
+参考：
+- VINS-Fusion: https://github.com/HKUST-Aerial-Robotics/VINS-Fusion
+- OpenVINS IMU propagation: https://docs.openvins.com/propagation.html
+- OpenVINS FEJ: https://docs.openvins.com/fej.html
+- Point-LIO: https://doi.org/10.1002/aisy.202200459

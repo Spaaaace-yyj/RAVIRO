@@ -7,7 +7,7 @@ void check(bool ok, const char *detail) {
   if (!ok)
     throw std::runtime_error(detail);
 }
-static void optionalSensors() {
+static void optionalSensors(bool hybrid) {
   const std::vector<double> matrix{
       0., -1., 0., .1, 1., 0., 0., .2, 0., 0., 1., .3, 0., 0., 0., 1.};
   auto p = poseFromMatrix(matrix, "test");
@@ -27,6 +27,7 @@ static void optionalSensors() {
             invalidMatrix(bad_row), "invalid YAML matrices rejected");
 
   Config stereo;
+  stereo.hybrid_imu = hybrid;
   stereo.camera_enabled[2] = false;
   stereo.tof_enabled = false;
   Estimator s(stereo);
@@ -68,6 +69,7 @@ static void optionalSensors() {
         "stereo-only cold initialization without mono and ToF");
 
   Config plane;
+  plane.hybrid_imu = hybrid;
   plane.camera_enabled = {false, false, true};
   plane.tof_enabled = false;
   bool rejected = false;
@@ -121,9 +123,10 @@ static void optionalSensors() {
   simulate(2, false);
   std::cout << "YAML transform, disabled sensors, plane visual initialization passed\n";
 }
-static void parallelEquivalence() {
+static void parallelEquivalence(bool hybrid) {
   cv::setNumThreads(1);
   Config serial, multi;
+  serial.hybrid_imu = multi.hybrid_imu = hybrid;
   serial.tof_enabled = multi.tof_enabled = false;
   multi.vision_threads = 3;
   Estimator a(serial), b(multi);
@@ -179,9 +182,11 @@ static void parallelEquivalence() {
   std::cout << "1 vs 3 vision threads: state, covariance and diagnostics agree\n";
 }
 int main() {
-  parallelEquivalence();
+  parallelEquivalence(false);
+  parallelEquivalence(true);
   cv::setNumThreads(1);
-  optionalSensors();
+  optionalSensors(false);
+  optionalSensors(true);
   Estimate event;
   event.clone(0);
   auto origin = event.P;
