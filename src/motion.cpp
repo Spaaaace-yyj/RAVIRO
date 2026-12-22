@@ -37,7 +37,7 @@ void Estimate::propagate(double h, const Config &c) {
   const R I = R::Identity();
   V phi = x.w * h;
   R U = expSO3(phi);
-  M F = M::Identity(21, 21), Q = M::Zero(21, 21);
+  Eigen::Matrix<double, 21, 21> F = Eigen::Matrix<double, 21, 21>::Identity(), Q = Eigen::Matrix<double, 21, 21>::Zero();
   F.block<3, 3>(0, 0) = U.transpose();
   F.block<3, 3>(0, 12) = h * jr(phi);
   F.block<3, 3>(3, 6) = h * I;
@@ -121,6 +121,47 @@ void Estimate::update(const M &H, const D &innovation, double sigma) {
   P = ((P + P.transpose()) * .5).eval();
   correct(dx);
 }
+int Estimate::updateImu(const V &g, const V &a, const Config &cfg) {
+  // IMU observes only the 21-dimensional body. Avoid dense work on zero
+  // Jacobian columns; retain every covariance cross-correlation.
+  Eigen::Matrix<double, 6, 21> H = Eigen::Matrix<double, 6, 21>::Zero();
+  Eigen::Matrix<double, 6, 1> z;
+  const V f = x.rot.transpose() * (x.a + 9.81 * V::UnitZ());
+  int k = 0, mask = 0;
+  for (int i = 0; i < 6; ++i) {
+    const int j = i % 3;
+    const double val = i < 3 ? g[j] : a[j];
+    if (!std::isfinite(val) ||
+        std::abs(val) >= .995 * (i < 3 ? cfg.gyro_limit : cfg.accel_limit))
+      continue;
+    mask |= 1 << i;
+    if (i < 3) {
+      H(k, 12+j) = H(k, 15+j) = 1;
+      z(k) = val - x.w[j] - x.bg[j];
+    } else {
+      H.block<1, 3>(k, 0) = skew(f).row(j);
+      H.block<1, 3>(k, 9) = x.rot.col(j).transpose();
+      H(k, 18+j) = 1;
+      z(k) = val - f[j] - x.ba[j];
+    }
+    const double sigma = i < 3 ? .008 : .12;
+    H.row(k) /= sigma;
+    z(k++) /= sigma;
+  }
+  if (!k) return mask;
+  const M C = P.leftCols(21) * H.topRows(k).transpose();
+  M S = H.topRows(k) * C.topRows(21);
+  S.diagonal().array() += 1.;
+  Eigen::LDLT<M> solver(S);
+  if (!solver.isPositive()) return 0;
+  const M KT = solver.solve(C.transpose());
+  const D dx = KT.transpose() * z.head(k);
+  if (!dx.allFinite()) return 0;
+  P.noalias() -= C * KT;
+  P = ((P + P.transpose()) * .5).eval();
+  correct(dx);
+  return mask;
+}
 void Estimate::clone(double time) {
   int k = firstLandmark(), n = P.rows(), tail = n - k;
   Clone c;
@@ -177,7 +218,9 @@ Estimator::Estimator(Config c) : cfg(c) {
   if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
         cfg.angular > 0 && cfg.pixel_sigma > 0 && cfg.window >= 3 &&
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
-        cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20))
+        cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
+        cfg.track_update_sec >= .06 && cfg.track_update_sec <= .32 &&
+        cfg.max_factor_tracks >= 10 && cfg.max_factor_tracks <= 500))
     throw std::invalid_argument("invalid estimator configuration");
   if (std::none_of(cfg.camera_enabled.begin(), cfg.camera_enabled.end(),
                    [](bool enabled) { return enabled; }))
@@ -197,10 +240,11 @@ void Estimator::advance(double stamp) {
   while (dt > 1e-10) {
     double h = std::min(dt, .005);
     prior.propagate(h, cfg);
-    output.propagate(h, cfg);
+    if (!cfg.persistent_vision) output.propagate(h, cfg);
     dt -= h;
   }
   t = stamp;
+  if (cfg.persistent_vision) output = prior;
   decide();
 }
 void Estimator::imu(double time, const V &g, const V &a) {
@@ -250,43 +294,23 @@ void Estimator::imu(double time, const V &g, const V &a) {
   // pulse. Let it reset at the next sample rather than fitting the pulse
   // with a fictitious attitude change when gyros are unavailable.
   for (auto *s : {&prior, &output}) {
+    if (cfg.persistent_vision && s == &output) break;
     if (cfg.jump && time > stats.event && time - stats.event <= .012)
       s->P.diagonal().segment<3>(9).array() += 400.;
-    M H = M::Zero(6, s->P.cols());
-    D z(6);
-    V f = s->x.rot.transpose() * (s->x.a + 9.81 * V::UnitZ());
-    int k = 0;
-    for (int i = 0; i < 6; i++) {
-      int j = i % 3;
-      double val = i < 3 ? g[j] : a[j];
-      if (!std::isfinite(val) ||
-          std::abs(val) >= .995 * (i < 3 ? cfg.gyro_limit : cfg.accel_limit)) {
-        if (s == &prior)
-          stats.clips++;
-        continue;
-      }
-      if (s == &prior)
-        stats.mask |= 1 << i;
-      if (i < 3) {
-        H(k, 12 + j) = H(k, 15 + j) = 1;
-        z[k] = val - s->x.w[j] - s->x.bg[j];
-      } else {
-        H.block<1, 3>(k, 0) = skew(f).row(j);
-        H.block<1, 3>(k, 9) = s->x.rot.col(j).transpose();
-        H(k, 18 + j) = 1;
-        z[k] = val - f[j] - s->x.ba[j];
-      }
-      double sigma = i < 3 ? .008 : .12;
-      H.row(k) /= sigma;
-      z[k++] /= sigma;
-    }
+    const int mask = s->updateImu(g, a, cfg);
     if (s == &prior) {
-      stats.used_axes += k;
-      if (k)
-        stats.imu = time;
+      stats.mask = mask;
+      for (int i = 0; i < 6; ++i) {
+        const double val = i < 3 ? g[i] : a[i-3];
+        if (!std::isfinite(val) ||
+            std::abs(val) >= .995 * (i < 3 ? cfg.gyro_limit : cfg.accel_limit))
+          ++stats.clips;
+        if (mask & (1 << i)) ++stats.used_axes;
+      }
+      if (mask) stats.imu = time;
     }
-    s->update(H.topRows(k), z.head(k), 1);
   }
+  if (cfg.persistent_vision) output = prior;
 }
 std::string Estimator::health() const {
   if (!ready || !scale)

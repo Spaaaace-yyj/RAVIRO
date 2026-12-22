@@ -1,11 +1,20 @@
 #include "raviro.hpp"
 #include "parallel.hpp"
 #include <algorithm>
+#include <chrono>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 namespace raviro {
 using Points = std::vector<cv::Point2f>;
-static std::vector<uchar> flow(const cv::Mat &a, const cv::Mat &b,
+static std::vector<cv::Mat> pyramid(const cv::Mat &img) {
+  std::vector<cv::Mat> out;
+  // Own the pixels (input may be a ROS message buffer) and reuse gradients.
+  cv::buildOpticalFlowPyramid(img, out, {19,19}, 3, true,
+                             cv::BORDER_REFLECT_101, cv::BORDER_CONSTANT, false);
+  return out;
+}
+static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
+                               const std::vector<cv::Mat> &b,
                                const Points &p, Points &q) {
   Points back;
   std::vector<uchar> ok, reverse;
@@ -14,8 +23,8 @@ static std::vector<uchar> flow(const cv::Mat &a, const cv::Mat &b,
   cv::calcOpticalFlowPyrLK(b, a, q, back, reverse, err2, {19, 19}, 3);
   for (size_t i = 0; i < p.size(); i++)
     ok[i] = ok[i] && reverse[i] && cv::norm(p[i] - back[i]) < .8 &&
-            err[i] < 24 && q[i].x >= 4 && q[i].y >= 4 && q[i].x < b.cols - 4 &&
-            q[i].y < b.rows - 4;
+            err[i] < 24 && q[i].x >= 4 && q[i].y >= 4 && q[i].x < b[0].cols - 4 &&
+            q[i].y < b[0].rows - 4;
   return ok;
 }
 void Frontend::track(double time, int id, const cv::Mat &img,
@@ -23,6 +32,7 @@ void Frontend::track(double time, int id, const cv::Mat &img,
                      std::vector<Track> &done) {
   if (img.empty())
     return;
+  auto current_pyramid = pyramid(img);
   Points p, q;
   std::vector<Track> good;
   cv::Mat mask(img.size(), CV_8U, cv::Scalar(255));
@@ -33,7 +43,8 @@ void Frontend::track(double time, int id, const cv::Mat &img,
         ++it;
       p.push_back(it->pixel);
     }
-    auto ok = flow(last, img, p, q);
+    if (last_pyramid.empty()) last_pyramid = pyramid(last);
+    auto ok = flow(last_pyramid, current_pyramid, p, q);
     for (size_t i = 0; i < tracks.size(); i++) {
       auto &tr = tracks[i];
       if (!ok[i]) {
@@ -61,13 +72,14 @@ void Frontend::track(double time, int id, const cv::Mat &img,
     p.clear();
     for (auto &tr : tracks)
       p.push_back(tr.back().pixel);
-    auto ok = flow(img, right, p, q);
+    auto ok = flow(current_pyramid, pyramid(right), p, q);
     for (size_t i = 0; i < p.size(); i++)
       if (ok[i] && std::abs(p[i].y - q[i].y) < .9 && p[i].x - q[i].x > .65 &&
           p[i].x - q[i].x < .35 * img.cols)
         tracks[i].push_back({time, 1, q[i]});
   }
-  last = img.clone();
+  last = current_pyramid[0];
+  last_pyramid = std::move(current_pyramid);
   stamp = time;
 }
 void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
@@ -81,6 +93,17 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
                   [](const cv::Mat &im) { return im.empty(); }))
     return;
   advance(time);
+  const State before = output.x;
+  using Clock = std::chrono::steady_clock;
+  auto phase = Clock::now();
+  auto elapsed_ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now()-phase).count(); };
+  stats.tracking_ms = stats.map_ms = stats.factor_ms = 0;
+  auto mapUpdate = [&](const Track &tr, bool is_promotion) {
+    auto begin = Clock::now();
+    bool ok = is_promotion ? promote(tr) : observeLandmark(tr);
+    stats.map_ms += std::chrono::duration<double, std::milli>(Clock::now()-begin).count();
+    return ok;
+  };
   if (!prior.poses.empty() && time <= prior.poses.back().t)
     return;
   // A stream can be alive while its image is fully occluded. Reject uniform
@@ -107,7 +130,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   for (const auto &lm : prior.landmarks)
     live_map += !usable[lm.camera].empty();
   bool keep_anchor =
-      scale && !prior.jump.size() && live_map < 5 &&
+      !cfg.persistent_vision && scale && !prior.jump.size() && live_map < 5 &&
       t - (cfg.stereo_enabled() ? stats.metric : stats.plane_metric) > .12 &&
       prior.poses.size() > size_t(cfg.window) &&
       time - prior.poses.front().t < 1.2 &&
@@ -166,6 +189,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         done.push_back(std::move(tr));
       f.tracks.clear();
       f.last = usable[i].clone();
+      f.last_pyramid.clear();
       f.stamp = time;
     } else if (!usable[i].empty()) {
       if (!parallel_tracking || i == 1)
@@ -178,6 +202,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         done.push_back(std::move(tr));
       f.tracks.clear();
       f.last.release();
+      f.last_pyramid.clear();
     }
     for (const auto &tr : f.tracks)
       for (auto it = tr.rbegin(); it != tr.rend() && it->t == time; ++it)
@@ -188,7 +213,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         // Current observation only: old samples were consumed at promotion or
         // previous map updates, and must never enter the structureless factor.
         if (it->back().t == time) {
-          if (!observeLandmark(*it)) {
+          if (!mapUpdate(*it, false)) {
             it = f.tracks.erase(it);
             continue;
           }
@@ -211,7 +236,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         }
         // For low parallax, try to mature the live track with old+new views.
         // Dropped pixels are not fused, and no map measurements are reused.
-        if (time - it->front().t >= .20 && promote(*it)) {
+        if (time - it->front().t >= .20 && mapUpdate(*it, true)) {
           it->erase(it->begin(),
                     std::find_if(it->begin(), it->end(),
                                  [&](const Sample &u) { return u.t == time; }));
@@ -224,14 +249,15 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
             it = f.tracks.erase(it);
             continue;
           }
-          active.push_back(*it);
+          if (!cfg.persistent_vision) active.push_back(*it);
         }
-      } else if (time - it->front().t >= .32 ||
+      } else if (time - it->front().t >=
+                     (cfg.persistent_vision ? cfg.track_update_sec + .025 * ((it->id / 3) % 3) : .32) ||
                  (int(prior.poses.size()) > cfg.window &&
                   it->front().t <= prior.poses.front().t)) {
         // A mature, live track becomes a correlated landmark instead of
         // being discarded. No old pixels may be fused again.
-        if (promote(*it)) {
+        if (mapUpdate(*it, true)) {
           it->erase(it->begin(),
                     std::find_if(it->begin(), it->end(),
                                  [&](const Sample &u) { return u.t == time; }));
@@ -241,11 +267,13 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
           continue;
         }
       } else {
-        active.push_back(*it);
+        if (!cfg.persistent_vision) active.push_back(*it);
       }
       ++it;
     }
   }
+  stats.tracking_ms = std::max(0., elapsed_ms() - stats.map_ms);
+  phase = Clock::now();
   done.erase(std::remove_if(done.begin(), done.end(),
                             [&](const Track &tr) {
                               return prior.landmarkIndex(tr.id) >= 0;
@@ -261,8 +289,17 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
     scale = true;
     stats.scale_source = 1;
   }
-  // Only terminated tracks enter the persistent prior. Refit open tracks from
-  // scratch.
+  stats.map_ms += elapsed_ms();
+  phase = Clock::now();
+  // Long tracks are preferred when processing budget is limited.
+  if (cfg.persistent_vision && int(done.size()) > cfg.max_factor_tracks) {
+    std::stable_sort(done.begin(), done.end(), [](const Track &a, const Track &b) {
+      return a.size() > b.size();
+    });
+    done.resize(cfg.max_factor_tracks);
+  }
+  // Persistent mode consumes each pixel once; legacy mode also refits open
+  // tracks against the persistent prior for a provisional output.
   fuse(prior, done, true);
   if (keep_anchor) {
     prior.erasePose(1);
@@ -273,7 +310,11 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       prior.pop();
   }
   output = prior;
-  fuse(output, active, false);
+  if (!cfg.persistent_vision) fuse(output, active, false);
+  stats.factor_ms = elapsed_ms();
+  stats.visual_dp = (output.x.p-before.p).norm();
+  stats.visual_dv = (output.x.v-before.v).norm();
+  stats.visual_dr = Eigen::AngleAxisd(before.rot.transpose()*output.x.rot).angle();
   // Planned non-stereo configurations can initialize from the existing
   // metric plane+visual factor, not from a range reading alone. Require
   // repeated successful current-time updates with fresh co-visible ranges.

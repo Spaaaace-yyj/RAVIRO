@@ -1,8 +1,12 @@
 #include "raviro.hpp"
 #include "calibration.hpp"
 #include "pinhole.hpp"
+#include "predictor.hpp"
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <set>
+#include <iterator>
+#include <type_traits>
+#include <optional>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -57,7 +61,18 @@ class Node : public rclcpp::Node {
   }
   Estimator filter;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subs;
-  rclcpp::Publisher<Odom>::SharedPtr odom;
+  rclcpp::Publisher<Odom>::SharedPtr odom, fast_odom;
+  rclcpp::Publisher<Status>::SharedPtr fast_status;
+  // Worker writes only an anchor mailbox. ROS executor owns the predictor
+  // and its input history; neither ever locks the visual state.
+  std::mutex prediction_mutex;
+  std::optional<PredictionAnchor> pending_anchor;
+  Pose pending_mount, prediction_mount;
+  uint64_t prediction_epoch = 0, executor_epoch = 0;
+  int64_t last_anchor = -1;
+  FastPredictor predictor;
+  bool fast_enabled = false, last_fast_valid = false;
+  int64_t last_fast_status = -1;
   rclcpp::Publisher<Status>::SharedPtr status;
   rclcpp::Publisher<TF>::SharedPtr tf;
   // Only the estimator worker may access filter, calibration and reorder queue.
@@ -88,7 +103,11 @@ class Node : public rclcpp::Node {
   std::array<ImageCalibration, 4> image_calibration;
   std::array<int64_t, 4> offset_ns{};
   int64_t stereo_tolerance = 0;
-  uint64_t stereo_pairs = 0, async_pairs = 0;
+  uint64_t stereo_pairs = 0, async_pairs = 0, stereo_skipped = 0;
+  std::array<uint64_t, 5> late_by_stream{};
+  // When recovering from load, retain the newest complete eligible pair
+  // rather than spending the remaining budget on obsolete stereo work.
+  bool coalesce_stereo = false;
   Pose imuFromSensor(int i) const {
     const auto &b = mounts.at(imu_frame);
     const auto &p = mounts.at(names[i]);
@@ -360,6 +379,12 @@ class Node : public rclcpp::Node {
       "mono_optical_frame", "tof_optical_frame"};
   void reset() {
     filter = Estimator(cfg);
+    {
+      std::lock_guard<std::mutex> guard(prediction_mutex);
+      ++prediction_epoch;
+      pending_anchor.reset();
+    }
+    last_anchor = -1;
     queue.clear();
     last = latest = published = -1;
     resets++;
@@ -400,6 +425,10 @@ class Node : public rclcpp::Node {
             ingress.push_back({arrival, visual, [fn, m]() { fn(m); }});
           }
           ingress_cv.notify_one();
+          if constexpr (std::is_same_v<Msg, Imu>) {
+            if (fast_enabled && m->header.frame_id == imu_frame)
+              fastPredict(*m);
+          }
         }));
   }
   void runWorker() {
@@ -446,6 +475,8 @@ class Node : public rclcpp::Node {
       t += offset_ns.at(i);
     if (t < 0 || t <= last) {
       late++;
+      if constexpr (std::is_same_v<Msg, Imu>) ++late_by_stream[4];
+      else ++late_by_stream[i];
       return;
     }
     latest = std::max(latest, t);
@@ -582,6 +613,8 @@ class Node : public rclcpp::Node {
     }
     transitions();
     if (published < 0 || stamp - published >= 10000000 || any) {
+      if (fast_enabled && (any || last_anchor < 0 || stamp-last_anchor >= 50000000LL))
+        offerAnchor(stamp);
       report(stamp);
       published = stamp;
     }
@@ -602,6 +635,22 @@ class Node : public rclcpp::Node {
       return;
     }
   }
+  bool newerStereoReady(int64_t stamp) const {
+    if (!cfg.stereo_enabled()) return false;
+    // queue contains corrected timestamps. Do not pair an image with itself.
+    for (auto it = queue.upper_bound(stamp + stereo_tolerance);
+         it != queue.end() && latest-it->first >= hold; ++it) {
+      const auto &images = it->second.image;
+      if (images[0] && images[1]) return true;
+      if (bool(images[0]) == bool(images[1])) continue;
+      const int other = images[0] ? 1 : 0;
+      for (auto jt = std::next(it); jt != queue.end() &&
+           jt->first-it->first <= stereo_tolerance; ++jt) {
+        if (jt->second.image[other] && !jt->second.image[1-other]) return true;
+      }
+    }
+    return false;
+  }
   void drain() {
     if (!mounts.count(imu_frame))
       return;
@@ -620,12 +669,18 @@ class Node : public rclcpp::Node {
       pairStereo(last, entry.mapped());
       // On real hardware discard excessively old camera work as a whole
       // stereo pair, but retain IMU and ToF measurements at this timestamp.
-      if (max_visual_lag && latest-last > max_visual_lag) {
+      const bool old_pair = entry.mapped().image[0] && entry.mapped().image[1];
+      const bool stale = max_visual_lag && latest-last > max_visual_lag;
+      const bool superseded = coalesce_stereo && old_pair &&
+          latest-last > hold + 33000000LL && newerStereoReady(last);
+      if (stale || superseded) {
+        stereo_skipped += old_pair;
         for (int i = 0; i < 3; ++i) {
+          if (!stale && i == 2) continue;
           visual_skipped += bool(entry.mapped().image[i]);
           entry.mapped().image[i].reset();
         }
-        if (!entry.mapped().imu && !entry.mapped().image[3]) {
+        if (!entry.mapped().imu && !entry.mapped().image[2] && !entry.mapped().image[3]) {
           if (elapsed(slice) >= .004) break;
           continue;
         }
@@ -657,6 +712,15 @@ class Node : public rclcpp::Node {
                                  : "SMOOTH")
         << " scale=" << f.scale << " scale_source=" << s.scale_source
         << " stereo_pairs=" << stereo_pairs << " async_pairs=" << async_pairs
+        << " stereo_skipped=" << stereo_skipped
+        << " late_left=" << late_by_stream[0] << " late_right=" << late_by_stream[1]
+        << " late_imu=" << late_by_stream[4]
+        << " visual_dp=" << s.visual_dp << " visual_dv=" << s.visual_dv
+        << " visual_dr=" << s.visual_dr
+        << " innovation_rejected=" << s.innovation_rejected
+        << " correction_rejected=" << s.correction_rejected
+        << " track_ms=" << s.tracking_ms << " factor_ms=" << s.factor_ms
+        << " map_ms=" << s.map_ms
         << " enabled_mask=" << enabled_mask() << " stereo=" << s.stereo << " mono=" << s.mono
         << " right=" << s.right << " planes=" << s.planes
         << " clips=" << s.clips << " jumps=" << s.events
@@ -685,8 +749,12 @@ class Node : public rclcpp::Node {
          (f.health() == "LOST" || f.health() == "COASTING")) ||
         std::abs(f.t - stamp * 1e-9) > 1e-6)
       return;
-    const auto &x = f.output.x;
-    const auto &b = mounts.at(imu_frame);
+    if (publishOdom(f.output, mounts.at(imu_frame), stamp, odom, true))
+      odom_count++;
+  }
+  bool publishOdom(const Estimate &estimate, const Pose &b, int64_t stamp,
+                   const rclcpp::Publisher<Odom>::SharedPtr &pub, bool publish_transform) {
+    const auto &x = estimate.x;
     V lever = -b.rot.transpose() * b.p;
     R U = x.rot * b.rot.transpose();
     V p = x.p + x.rot * lever, w = b.rot * x.w,
@@ -720,22 +788,21 @@ class Node : public rclcpp::Node {
     J.block<3, 3>(6, 6) = U.transpose();
     J.block<3, 3>(6, 12) = -b.rot * skew(lever);
     J.block<3, 3>(9, 12) = b.rot;
-    M cov = J * f.output.P.topLeftCorner(21, 21) * J.transpose();
+    M cov = J * estimate.P.topLeftCorner(21, 21) * J.transpose();
     if (!cov.allFinite() || !q.coeffs().allFinite() || !p.allFinite() ||
         !v.allFinite() || !w.allFinite()) {
       RCLCPP_ERROR_THROTTLE(
           get_logger(), steady_clock_, 1000,
           "[EST] Non-finite state/covariance, suppressing odometry");
-      return;
+      return false;
     }
     for (int i = 0; i < 6; i++)
       for (int j = 0; j < 6; j++) {
         msg.pose.covariance[6 * i + j] = cov(i, j);
         msg.twist.covariance[6 * i + j] = cov(i + 6, j + 6);
       }
-    odom->publish(msg);
-    odom_count++;
-    if (tf) {
+    pub->publish(msg);
+    if (publish_transform && tf) {
       TF t;
       t.transforms.resize(1);
       auto &tr = t.transforms[0];
@@ -747,6 +814,65 @@ class Node : public rclcpp::Node {
       tr.transform.translation.z = p.z();
       tf->publish(t);
     }
+    return true;
+  }
+
+  void offerAnchor(int64_t stamp) {
+    const auto health = filter.health();
+    PredictionAnchor a;
+    a.stamp = stamp;
+    a.visual_stamp = std::llround(filter.stats.visual * 1e9);
+    a.valid = filter.ready && filter.scale && filter.stats.mask == 63 &&
+              (health == "TRACKING" || health == "DEGRADED") &&
+              !filter.output.jump.size() &&
+              std::abs(filter.t-stamp*1e-9) < 1e-6;
+    if (a.valid) {
+      a.state = filter.output.x;
+      a.covariance = filter.output.P.topLeftCorner(21,21);
+    }
+    std::lock_guard<std::mutex> guard(prediction_mutex);
+    pending_anchor = std::move(a);
+    pending_mount = mounts.at(imu_frame);
+    last_anchor = stamp;
+  }
+  void fastPredict(const Imu &m) {
+    std::optional<PredictionAnchor> anchor;
+    uint64_t epoch;
+    {
+      std::lock_guard<std::mutex> guard(prediction_mutex);
+      epoch = prediction_epoch;
+      if (executor_epoch != epoch) {
+        predictor.reset();
+        last_fast_status = -1;
+        executor_epoch = epoch;
+      }
+      if (pending_anchor) {
+        anchor = std::move(pending_anchor);
+        pending_anchor.reset();
+        prediction_mount = pending_mount;
+      }
+    }
+    const auto &g = m.angular_velocity;
+    const auto &a = m.linear_acceleration;
+    const int64_t stamp = rclcpp::Time(m.header.stamp).nanoseconds();
+    bool valid = predictor.push({stamp, V(g.x,g.y,g.z), V(a.x,a.y,a.z)},
+                                std::move(anchor));
+    // Reset can occur during replay; never publish a stale local frame.
+    std::lock_guard<std::mutex> guard(prediction_mutex);
+    if (epoch != prediction_epoch) return;
+    if (valid) valid = publishOdom(predictor.estimate, prediction_mount, stamp, fast_odom, false);
+    if (last_fast_status >= 0 && valid == last_fast_valid &&
+        stamp-last_fast_status < 50000000LL) return;
+    last_fast_status = stamp;
+    last_fast_valid = valid;
+    std::ostringstream ss;
+    ss << "valid=" << valid << " imu_stamp_ns=" << stamp
+       << " anchor_age_ms=" << predictor.anchorAgeNs()/1e6
+       << " visual_age_ms=" << predictor.visualAgeNs()/1e6
+       << " replayed=" << predictor.replayed;
+    Status st;
+    st.data = ss.str();
+    fast_status->publish(st);
   }
 
 public:
@@ -762,6 +888,12 @@ public:
     cfg.jerk = declare_parameter("jerk", cfg.jerk);
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
+    cfg.persistent_vision = startupParam("vision.persistent_updates", false);
+    cfg.visual_innovation_gate = startupParam("vision.innovation_gate", false);
+    cfg.track_update_sec = startupParam("vision.track_update_sec", .12);
+    cfg.max_factor_tracks = startupParam("vision.max_factor_tracks", 80);
+    fast_enabled = startupParam("compute.fast_prediction", false);
+    coalesce_stereo = startupParam("compute.coalesce_stereo", false);
     cfg.vision_threads = startupParam("compute.vision_threads", 1);
     const int opencv_threads = startupParam("compute.opencv_threads", 1);
     const double max_lag = startupParam("compute.max_visual_lag_ms", 0.);
@@ -781,6 +913,11 @@ public:
     cfg.camera_enabled[2] = startupParam("enable.mono", true);
     cfg.tof_enabled = startupParam("enable.tof", true);
     filter = Estimator(cfg);
+    predictor = FastPredictor(cfg);
+    if (fast_enabled) {
+      fast_odom = create_publisher<Odom>("/raviro/imu_propagate", 10);
+      fast_status = create_publisher<Status>("/raviro/prediction_status", 10);
+    }
     extrinsic_source = startupParam("extrinsics.source", std::string("tf"));
     if (extrinsic_source != "tf" && extrinsic_source != "yaml")
       throw std::invalid_argument("extrinsics.source must be tf or yaml");

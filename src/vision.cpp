@@ -43,7 +43,8 @@ bool planeSeed(const Estimate &s, const std::array<Camera, 4> &cams,
 }
 bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
             const Track &tr, M &H, D &z, bool &stereo, bool &on_plane,
-            bool allow_plane, double pixel_sigma, bool prefer_plane = false) {
+            bool allow_plane, double pixel_sigma, bool prefer_plane = false,
+            double gross_gate = 15.) {
   if (tr.size() < 3 || tr.front().t == tr.back().t)
     return false;
   std::vector<View> views;
@@ -121,7 +122,7 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
       X += (G.transpose() * G).ldlt().solve(G.transpose() * r);
   }
   if (!r.allFinite() ||
-      r.head(pixels).cwiseAbs().maxCoeff() > (on_plane ? 4. : 15.) ||
+      r.head(pixels).cwiseAbs().maxCoeff() > (on_plane ? 4. : gross_gate) ||
       (on_plane && std::abs(r[pixels]) > 2. * pixel_sigma))
     return false;
   // Huber IRLS on each two-dimensional feature, followed by landmark
@@ -153,9 +154,11 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     rows += 2 * tr.size();
   M H(rows, n);
   D z(rows);
+  std::vector<uchar> accepted(tracks.size(), 1);
   for (int pass = 0; pass < 2; pass++) {
     int k = 0, st = 0, mo = 0, rt = 0, current = 0, now_stereo = 0, planar = 0;
     std::array<int, 3> used{};
+    double newest = -100., newest_metric = -100.;
     bool allow_plane = cfg.tof_enabled && s.poses.size() && t - stats.tof < .12 &&
                        stats.tof_valid >= 56 && stats.tof_inliers >= 56 &&
                        (stats.tof_result == "fused" ||
@@ -170,6 +173,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     // Per-track work is independent; stack results in original order.
     parallelFor(int(tracks.size()), tracks.size() >= 16 ? cfg.vision_threads : 1,
                 [&](int index) {
+      if (pass && !accepted[index]) return;
       const auto &tr = tracks[index];
       auto &result = results[index];
       auto &J = result.J;
@@ -178,10 +182,28 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       auto &on_plane = result.on_plane;
       if (!factor(s, cam, tr, J, r, stereo, on_plane,
                   allow_plane && tr.front().t >= stats.plane_since,
-                  cfg.pixel_sigma, !scale && !cfg.stereo_enabled()) &&
+                  cfg.pixel_sigma, !scale && !cfg.stereo_enabled(),
+                  cfg.visual_innovation_gate ? 6. : 15.) &&
           !(on_plane &&
-            factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma)))
+            factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma, false,
+                   cfg.visual_innovation_gate ? 6. : 15.))) {
+        if (!pass && cfg.visual_innovation_gate) accepted[index] = 0;
         return;
+      }
+      if (!pass && cfg.visual_innovation_gate) {
+        M S = J * base.P * J.transpose();
+        S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
+        Eigen::LDLT<M> solve(S);
+        const double dof = r.size();
+        // Wilson-Hilferty approximation to chi-square 99.9% threshold.
+        const double threshold = dof * std::pow(1. - 2./(9.*dof) +
+                                   3.0902*std::sqrt(2./(9.*dof)), 3);
+        if (!solve.isPositive() || !r.allFinite() ||
+            r.dot(solve.solve(r)) > threshold) {
+          accepted[index] = 0;
+          return;
+        }
+      }
       if (pass) {
         if (on_plane) {
           M B0(3, 2), B1(3, 2);
@@ -202,6 +224,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     for (size_t index = 0; index < tracks.size(); ++index) {
       const auto &tr = tracks[index];
       const auto &result = results[index];
+      if (!pass && !accepted[index]) ++stats.innovation_rejected;
       if (!result.valid) continue;
       const auto &J = result.J;
       const auto &r = result.r;
@@ -215,13 +238,16 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         mo++;
       else if (tr.front().camera == 1)
         rt++;
-      if (tr.back().t == t) {
+      if (tr.back().t == t || (cfg.persistent_vision && t-tr.back().t <= .05)) {
         current++;
+        newest = std::max(newest, tr.back().t);
         used[tr.front().camera]++;
         if (on_plane)
           planar++;
-        if (stereo)
+        if (stereo) {
           now_stereo++;
+          newest_metric = std::max(newest_metric, tr.back().t);
+        }
       }
     }
     if (k < 3) {
@@ -247,6 +273,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     if (!delta.allFinite() || delta.head<3>().norm() > .55 ||
         delta.segment<3>(3).norm() > 1.5) {
       stats.visual_result = "correction rejected";
+      ++stats.correction_rejected;
       s = base;
       return;
     }
@@ -264,9 +291,9 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       if (stats.visual_tracks >= 5)
         stats.visual_result = "fused";
       if (stats.visual_tracks >= 5)
-        stats.visual = t;
+        stats.visual = std::max(stats.visual, newest);
       if (stats.visual_stereo >= 5) {
-        stats.metric = t;
+        stats.metric = std::max(stats.metric, newest_metric);
         scale = true;
         stats.scale_source = 1;
       }

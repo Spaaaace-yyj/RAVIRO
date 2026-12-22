@@ -80,7 +80,7 @@ bool Estimator::promote(const Track &tr) {
     return false;
   // Orthogonal decomposition: augmentation consumes the landmark-column
   // component; the remaining independent component constrains the poses.
-  R noise = cfg.pixel_sigma * cfg.pixel_sigma * info.inverse();
+  R noise = cfg.pixel_sigma * cfg.pixel_sigma * info.ldlt().solve(R::Identity());
   M W = -info.ldlt().solve(G.transpose() * J);
   R rel = noise + W * prior.P * W.transpose();
   // Depth uncertainty relative to the anchor, not a world-frame prior.
@@ -95,6 +95,20 @@ bool Estimator::promote(const Track &tr) {
   M Jp = qr.householderQ().adjoint() * J;
   D rp = qr.householderQ().adjoint() * r;
   int rows = int(G.rows()) - 3;
+  if (cfg.visual_innovation_gate) {
+    const M J0 = Jp.bottomRows(rows);
+    const D r0 = rp.tail(rows);
+    M S = J0 * prior.P * J0.transpose();
+    S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
+    Eigen::LDLT<M> solver(S);
+    const double dof = rows;
+    const double threshold = dof * std::pow(1. - 2./(9.*dof) +
+                              3.0902*std::sqrt(2./(9.*dof)), 3);
+    if (!solver.isPositive() || r0.dot(solver.solve(r0)) > threshold) {
+      ++stats.innovation_rejected;
+      return false;
+    }
+  }
   prior.augmentLandmark({tr.id, X, camera}, W, noise);
   M H = M::Zero(rows, prior.P.cols());
   H.leftCols(J.cols()) = Jp.bottomRows(rows);

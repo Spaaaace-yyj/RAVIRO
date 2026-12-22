@@ -221,3 +221,62 @@ top -H -p "$(pgrep -n -x raviro_node)"
 - 当双目尺度约束近期不可用、当前健康相机的路标不足时，可暂时保留一个老锚帧，低基线时淘汰次老帧，仍限制在默认 8 个位姿内，锚帧最多保留 1.2 s。纯静止且没有成熟深度时，并不会伪造平移观测。
 - `[TRACK]` 的 `map(L/R/M)` 为三路仍跟踪的成熟地图点数，`map_visual` 为当前图像实际使用的地图点数；status 的 `map_added`、`map_rejected`、`retained_anchors` 分别为累计升级数、门控拒绝数、锚帧保留次数。
 - `COASTING` 表示视觉缺少超过 0.6 s、但距最后视觉不超过 1.5 s，且 IMU 全轴有效和位置协方差合格。超出则 LOST。正常单目 VIO 应保持 DEGRADED，而不是 COASTING。真实飞控使用前必须验证状态、协方差和时间戳，并在无效时采取独立安全策略；ROS Odometry 消息本身没有 validity 字段，PX4 不会自动读取此字符串。
+
+## P0–P2 双目评估（实验分支）
+
+与实测基线 `1c14b46` 对照，不改变 D435/PX4 标定、原始话题或原有
+`rm_flying_robot.yaml`。三个新配置均关闭下视和 ToF，保持双目+IMU 输入一致：
+
+| 配置文件 | 用途 |
+|---|---|
+| `rm_flying_robot_stereo_baseline.yaml` | 原配置仅关闭下视/ToF |
+| `rm_flying_robot_p1.yaml` | P1：15 ms 排序窗口、有界积压、完整双目对调度与高频预测 |
+| `rm_flying_robot_p2.yaml` | P2 实验：P1 + 持久视觉更新、逐轨迹创新门控、120 特征/10 克隆/18 路标 |
+
+所有配置保持原发布话题 `/raviro/odometry` 和 `/raviro/status`。
+开启 `compute.fast_prediction` 时另发布 `/raviro/imu_propagate` 和
+`/raviro/prediction_status`（含 valid、实际 IMU 时间戳、后端锚点年龄和视觉年龄）。
+预测器只在最新真实 IMU 到达时发布；从后端锚点重放有界 IMU 历史，
+不改历史状态时间戳、不重复融合已消费的 IMU。不在 IMU 削顶、长断流、
+锚点过旧、定位失效或重置时继续宣称有效预测。它不另外发布 TF。
+
+P2 实验模式启用 `vision.persistent_updates` 和 `vision.innovation_gate`：
+轨迹成熟后一次性融合或晋升为相关路标，避免每帧用不同活动轨迹重新生成
+一份临时输出；历史约束仍保留在后验协方差中。按轨迹的创新协方差门控，
+对结构过差/重投影残差过大的特征拒绝，限制每次参与更新的轨迹数量。
+本阶段没有引入完整 FEJ（传播、克隆、边缘化、路标的一致性需要独立验证），
+也没有更改 ToF、IMU 冲击模型或加入回环。
+
+### 同输入回放
+
+所有测试仅在隔离 ROS_DOMAIN_ID、无桨/不接飞控反馈的环境下进行；不要同时运行
+真实驱动与回放。先录制完整原始图像、IMU、CameraInfo 和 /tf_static。
+每组单独启动算法，例如：
+
+```bash
+ros2 launch raviro raviro.launch.py config:=$(ros2 pkg prefix --share raviro)/config/rm_flying_robot_p2.yaml
+```
+
+另一个终端先录输出，再在第三个终端以 1x 播放同一个输入包（不要使用输出包回灌）：
+
+```bash
+ros2 bag record -o p2_result /px4/imu /raviro/odometry /raviro/imu_propagate /raviro/status /raviro/prediction_status
+# 在第三个终端，替换为同一个输入包目录
+ros2 bag play /path/to/input_bag
+```
+
+`--start` / `--end` 应替换成物理起终点静止窗口（相对包内首个 IMU 的秒数），
+在源码目录使用：
+
+```bash
+python3 tools/benchmark_bag.py p2_result --start 5 8 --end 45 48 --json p2_result.json
+```
+
+脚本计算闭合误差、输出频率、相邻位移、非单调时间戳及相对最新 IMU 的状态年龄。
+相对 IMU 状态年龄反映算法跟随输入的能力，不是绝对采集到控制端的延迟；
+回放时不能用当前墙钟直接减原录包的时间戳。
+
+最初对比原 baseline 提交与新分支的 baseline 配置，再看 P1、P2；
+新分支 baseline 也受共同的 IMU 稀疏运算和金字塔缓存优化影响。
+比较精度时用同一组窗口，比较实时性时保持 1x 播放和同样 A7Z 负载。
+不使用合成短轨迹的结果作为实飞验收，不将新预测输出直接切换至 PX4。

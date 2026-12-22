@@ -1,0 +1,140 @@
+# P1 仅实时性基准（实验配置，不直接用于飞行闭环）
+# RM_flying_robot_control 实机标定（前视 D435 双目 + 下视 IMX214 + PX4 IMU）。
+# 来源：2026-12-21 用户重新标定的 camera_imu_calib_data-camchain-imucam.yaml（infra2）
+#       和 camera_imu_calib_data-camchain-imucam(1).yaml（infra1）。
+#       下视沿用 down_camera_calib_data-results-cam.txt、down_camera_imu_calib_data-results-imucam.txt。
+# 此文件只启动里程计，不会启动驱动、解锁、切换飞控定位源。
+# 首次使用请在无桨/安全台架确认话题、轴向、时间基准、图像尺寸、焦距与实际标定一致。
+raviro:
+  ros__parameters:
+    use_sim_time: false          # 实机使用传感器采集时间，不能混用仿真 /clock
+    publish_tf: false           # 与原 VINS 并行验证时避免重复 odom -> base_link；独立使用可开启
+    publish_prediction: false   # COASTING/LOST 不输出预测 odom；仍发布 status
+
+    # 1. 传感器选择。禁用后不订阅，不等待其标定，不记为故障。
+    enable:
+      left: true
+      right: true
+      mono: false                # P2 控制变量，仅双目+IMU
+      tof: false                 # 尚无本机 ToF 实测标定与驱动接口；不得直接启用示例外参
+
+    # 2. ROS 话题 / header.frame_id。前双目已经由 D435 驱动旋转 180°：
+    # 两份 Kalibr 文件分别为单相机-IMU 标定，均叫 cam0；按 rostopic 区分：
+    # infra2 = 左，infra1 = 右，不可交换。
+    # 保持与标定时完全一致的分辨率、旋转、裁剪、曝光模式和 IMX214 焦位。
+    # frame_id 必须是消息实际 header.frame_id；RealSense 名称取项目默认 camera_name。
+    frames:
+      imu: imu_link_flu          # driver_interface 将 PX4 FRD 转换为 FLU
+      left: camera_infra2_optical_frame
+      right: camera_infra1_optical_frame
+      mono: imx214_optical_frame
+      tof: tof_optical_frame     # 占位，接入 ToF 驱动后按实物修改
+    topics:
+      imu: /px4/imu
+      left_image: /camera/camera/infra2/image_rect_raw
+      right_image: /camera/camera/infra1/image_rect_raw
+      mono_image: /imx214/image_raw
+      # YAML 内参模式下，这三路 CameraInfo 不订阅；保留用于切换源。
+      left_info: /camera/camera/infra2/camera_info
+      right_info: /camera/camera/infra1/camera_info
+      mono_info: /imx214/camera_info
+      tof_range: /sensors/tof/range
+      tof_info: /sensors/tof/camera_info
+
+    # 3. 固定外参。16 个 double 按行展开，平移单位 m。
+    # T_parent_child: p_parent = R_parent_child * p_child + t_parent_child。
+    # YAML 内参时 T_imu_* 对应标定输入图像的光学坐标，不是 RAVIRO 内部校正后的坐标。
+    # RAVIRO 根据双目内外参计算 rectification，自动转换到新的校正光学系；不要预先再转一次。
+    extrinsics:
+      source: yaml               # yaml: 不读 tf_static；tf: 原仿真直接静态 TF 方式
+      # 约定 base_link 位于 PX4 IMU 原点且与 /px4/imu 的 FLU 轴完全一致。
+      # 未实测机体中心到 IMU 的杆臂；若 base_link 定义为几何中心，须用实测 T_base_imu 替换。
+      T_base_imu: [1.0, 0.0, 0.0, 0.0,
+                   0.0, 1.0, 0.0, 0.0,
+                   0.0, 0.0, 1.0, 0.0,
+                   0.0, 0.0, 0.0, 1.0]
+      # Kalibr infra2 的 T_cam_imu 求逆得到 T_imu_left（相机光学系 -> IMU FLU）。
+      T_imu_left: [ 0.008815938379789, 0.004176450064052, 0.999952417115607, 0.035830685286765,
+                  -0.999956911658504, 0.002944494326795, 0.008803679886588, 0.028311004484154,
+                  -0.002907586089836,-0.999986943523774, 0.004202228588290, 0.023370915175772,
+                  0.0,0.0,0.0,1.0]
+      # Kalibr infra1 的 T_cam_imu 求逆得到 T_imu_right（相机光学系 -> IMU FLU）。
+      T_imu_right: [ 0.017382529679183, 0.003897641277889, 0.999841315436816, 0.036687835549473,
+                   -0.999846288221351, 0.002358851980790, 0.017373420714457,-0.023147625579881,
+                   -0.002290762305679,-0.999989622051051, 0.003938044979081, 0.023299760582829,
+                   0.0,0.0,0.0,1.0]
+      # Kalibr T_ic（cam0 -> imu0），不是 T_ci；直接使用报告打印的 T_ic。
+      # IMX214 光轴接近 -IMU Z，符合下视布局；报告仅有 8 位小数。
+      T_imu_mono: [-0.70975591, 0.70419465,-0.01887979,-0.01013916,
+                    0.70400882, 0.71000483, 0.01627014,-0.00707389,
+                    0.02486209,-0.00174371,-0.99968937,-0.02125557,
+                    0.0,0.0,0.0,1.0]
+      # T_imu_tof: [...] # 实测 ToF 光学 -> IMU（位置 m、旋转 SO(3)）；缺失时启用会报错
+
+    # 4. 内参。按实际传给里程计的图像标定，包括驱动已处理过的 image_rect_raw。
+    # source: yaml = 读取本文件，不订阅 CameraInfo，自动 radtan 去畸变/双目极线校正。
+    # source: camera_info = 旧接口，要求输入已校正、零畸变，双目 P 与外参一致。
+    # K: [fx, fy, cx, cy]，单位 pixel；D: [k1,k2,p1,p2]（可加 k3），无量纲。
+    # 必须使用原标定尺寸，节点拒绝不匹配尺寸而不是盲目缩放 K。
+    intrinsics:
+      source: yaml
+      left:
+        width: 640              # Kalibr infra2 标定分辨率；内参与上一版一致
+        height: 480
+        K: [387.4960362105095, 385.2324055812512, 317.00416301685044, 235.6869547919801]
+        D: [0.0022644594892470902, -0.00022404584408437317,
+            -0.0007393497537651941, -0.0004762722386786741]
+      right:
+        width: 640
+        height: 480
+        K: [385.84369939532115, 383.62156638657694, 314.1686121552123, 236.47845813877802]
+        D: [0.01626761210222365, -0.019130277956705213,
+            -0.00042924275671733054, -0.0005381481767409163]
+      mono:
+        width: 640              # 与主项目 radxa_imx214_camera/config/imx214.yaml 一致；报告未独立列尺寸
+        height: 480
+        K: [705.285021941711, 700.5256276975501, 319.1945355868069, 234.5198267401506]
+        D: [0.12449881368444206, -0.1572459420683636,
+            -0.0009874003610391587, 0.00015582338973292668]
+      tof:
+        source: camera_info     # 8x8 斜距射线由真实驱动提供；也可填 yaml + width/height/K/D
+        # width: 8
+        # height: 8
+        # K: [fx, fy, cx, cy]   # 按厂商射线几何/实测标定；不可把普通相机 K 代入
+        # D: [0.0, 0.0, 0.0, 0.0] # ToF 不做图像插值，必须为零
+
+    # 5. 时间外参。t_estimator = header.stamp + offset_sec（秒）。
+    # IMU 是参考时钟。每个相机的偏移独立来自标定，要求当前驱动与标定时使用同一时间基准。
+    # 不会修复 PX4 boot time 与 ROS Unix time 不一致；也不可与上游重复补偿。
+    timing:
+      left_offset_sec: 0.003368048662688498   # Kalibr infra2: t_imu = t_cam + shift
+      right_offset_sec: 0.0033381537889897025 # Kalibr infra1: 独立标定时间偏移
+      mono_offset_sec: -0.005995879439673315  # Kalibr: t_imu = t_cam + shift
+      tof_offset_sec: 0.0                    # 未标定
+      stereo_tolerance_ms: 3.0               # 0=严格同戳；允许最大 3 ms 近似同帧，配对后用较早时刻
+    reorder_ms: 15              # 异步排序缓冲；必须大于 stereo_tolerance_ms。增加会引入输出延迟
+
+    # 6. 多核计算（A7Z 首轮台架测试配置）。ROS 接收与估计始终独立。
+    compute:
+      vision_threads: 3          # 视觉独立任务 OpenMP 线程数（含调用线程），1=关闭
+      opencv_threads: 1          # OpenCV 内部并行上限；如 CPU 争用则调为 1
+      max_visual_lag_ms: 100.0   # 超过此采集时间积压时跳过旧相机帧；IMU/ToF 不因此跳过；0=关闭
+
+      fast_prediction: true      # 新话题 /raviro/imu_propagate；原话题保留
+      coalesce_stereo: true      # 积压时优先更新较新的完整双目对
+    vision:
+      persistent_updates: false  # 实验：不反复拟合活动轨迹
+      innovation_gate: false
+      track_update_sec: 0.12
+      max_factor_tracks: 100
+    # 7. 估计器参数，以下延用 RAVIRO 原默认值，不是标定报告噪声的直接换算。
+    features: 70                # 每个相机前端最大跟踪特征数
+    window: 8                   # 滑窗最大视觉克隆数
+    landmarks_per_camera: 8     # 每个相机最多保留的成熟有深度路标
+    pixel_sigma: 0.65           # 视觉像素残差标准差 px，可按实机残差调节
+    jerk: 10.0                  # 连续时间线加速度随机游走强度（模型过程噪声）
+    angular: 3.0                # 连续时间角速度随机游走强度（模型过程噪声）
+    accel_limit: 156.96          # 加速度计饱和阈值 m/s²（16 g 假设，按实际飞控 IMU 量程核实）
+    gyro_limit: 34.9             # 陀螺饱和阈值 rad/s（约 2000 deg/s 假设，按实际量程核实）
+    jump: true                  # 启用冲击跳变候选机制
+    log_period_sec: 1.0          # 每秒输出 RX/TRACK/PERF；debug 增加估计值

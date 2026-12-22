@@ -25,6 +25,12 @@ struct Config {
   int features = 70, window = 8, landmarks_per_camera = 8;
   int vision_threads = 1; // independent tracking/factor jobs; 1 = serial
   bool jump = true;
+  // Opt-in P2 mode: retire/consume tracks once instead of refitting provisional
+  // active tracks against the persistent prior at every image.
+  bool persistent_vision = false;
+  bool visual_innovation_gate = false;
+  double track_update_sec = .12;
+  int max_factor_tracks = 80;
   std::array<bool, 3> camera_enabled{true, true, true};
   bool tof_enabled = true;
   bool stereo_enabled() const { return camera_enabled[0] && camera_enabled[1]; }
@@ -43,6 +49,7 @@ struct Track : std::vector<Sample> {
 };
 struct Frontend {
   cv::Mat last;
+  std::vector<cv::Mat> last_pyramid;
   std::vector<Track> tracks;
   double stamp = -1;
   uint64_t next_id = 0;
@@ -79,6 +86,7 @@ struct Estimate {
   void propagate(double dt, const Config &);
   void correct(const D &);
   void update(const M &, const D &, double sigma);
+  int updateImu(const V &gyro, const V &accel, const Config &);
   void clone(double);
   void pop();
   void erasePose(size_t);
@@ -90,6 +98,9 @@ struct Stats {
   // Latest frame diagnostics; do not affect fusion or covariance.
   int init_samples = 0, init_resets = 0, tof_valid = 0, tof_inliers = 0;
   int visual_tracks = 0, visual_stereo = 0, visual_candidates = 0;
+  uint64_t innovation_rejected = 0, correction_rejected = 0;
+  double tracking_ms = 0, map_ms = 0, factor_ms = 0;
+  double visual_dp = 0, visual_dv = 0, visual_dr = 0;
   std::array<int, 3> features = {0, 0, 0};
   // Current-time accepted tracks, grouped by the reference camera.
   std::array<int, 3> visual_by_camera = {0, 0, 0};
