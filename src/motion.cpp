@@ -435,6 +435,7 @@ void Estimate::eraseLandmark(size_t i) {
 Estimator::Estimator(Config c) : cfg(c) {
   if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
         cfg.angular > 0 && cfg.pixel_sigma > 0 &&
+        cfg.min_feature_distance > 0 && cfg.min_feature_distance <= 100 &&
         cfg.gyro_sigma > 0 && cfg.accel_sigma > 0 &&
         cfg.visual_gyro_bias_gain >= 0. && cfg.visual_gyro_bias_gain <= 1. &&
         cfg.msckf_final_nis_ratio > 0. && cfg.msckf_final_nis_ratio <= 5. &&
@@ -455,6 +456,10 @@ Estimator::Estimator(Config c) : cfg(c) {
   if (!cfg.stereo_enabled() && !cfg.tof_enabled)
     throw std::invalid_argument(
         "metric initialization requires stereo or a co-visible camera and ToF");
+  for (auto &f : front) {
+    f.raw_maps = cfg.raw_maps;
+    f.raw_tracking = cfg.raw_tracking;
+  }
   prior.gauge_consistency = output.gauge_consistency = cfg.gauge_consistency;
   prior.gauge_projection = output.gauge_projection = cfg.gauge_projection;
   prior.gauge_reset = output.gauge_reset = cfg.gauge_reset;

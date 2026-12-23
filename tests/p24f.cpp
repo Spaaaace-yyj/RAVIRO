@@ -464,6 +464,28 @@ void test_msckf_principal_point_bias() {
   check(plus.after_rel > 9.,
         "principal-point: offset case must preserve real yaw motion");
 }
+
+// 7) Optional raw-tracking coordinate map must round-trip raw -> rectified ->
+//    raw without introducing a static horizontal pixel bias.
+void test_pixel_map_roundtrip() {
+  PixelMap m;
+  m.valid = true;
+  m.K = cv::Matx33d(387.496, 0, 317.004, 0, 385.232, 235.687, 0, 0, 1);
+  m.D = cv::Vec4d(0.00226446, -0.000224046, -0.00073935, -0.000476272);
+  const double a = 0.4495 * D2R;
+  m.R = cv::Matx33d(1, 0, 0, 0, std::cos(a), -std::sin(a), 0, std::sin(a), std::cos(a));
+  m.Krect = cv::Matx33d(390.552, 0, 312.720, 0, 390.552, 235.622, 0, 0, 1);
+  const std::vector<cv::Point2f> raw{{100.f, 100.f}, {320.f, 240.f}, {500.f, 400.f}};
+  for (const auto &p : raw) {
+    const auto rect = m.toRect(p);
+    const auto back = m.toRaw(rect);
+    check(std::isfinite(rect.x) && std::isfinite(rect.y) &&
+              std::isfinite(back.x) && std::isfinite(back.y),
+          "pixel-map: finite round-trip");
+    check(cv::norm(back - p) < 0.02,
+          "pixel-map: raw->rect->raw must round-trip");
+  }
+}
 }  // namespace
 
 int main() {
@@ -475,6 +497,7 @@ int main() {
     test_landmark_known_yaw_and_gate();
     test_yaw_detector_sensitivity();
     test_msckf_principal_point_bias();
+    test_pixel_map_roundtrip();
     std::cout << "P24-F observability tests passed\n";
     return 0;
   } catch (const std::exception &ex) {

@@ -20,10 +20,31 @@ struct Camera : Pose {
   double fx = 0, fy = 0, cx = 0, cy = 0;
   V ray(double x, double y) const { return V((x - cx) / fx, (y - cy) / fy, 1); }
 };
+// Raw distorted pixel <-> common rectified pixel for one camera. Used only
+// by the optional raw-image tracking frontend ablation; estimator factors
+// always consume rectified coordinates.
+struct PixelMap {
+  cv::Matx33d K = cv::Matx33d::eye();
+  cv::Vec4d D = cv::Vec4d(0, 0, 0, 0);
+  cv::Matx33d R = cv::Matx33d::eye(); // raw -> rectified rotation
+  cv::Matx33d Krect = cv::Matx33d::eye();
+  bool valid = false;
+  cv::Point2f toRect(cv::Point2f p) const;
+  cv::Point2f toRaw(cv::Point2f p) const;
+};
 struct Config {
   double accel_limit = 156.96, gyro_limit = 34.9, jerk = 10, angular = 3,
          pixel_sigma = .65;
   int features = 70, window = 8, landmarks_per_camera = 8;
+  // Minimum separation (px) for newly detected features. The 13 px default
+  // preserves P2 behavior; VINS-Fusion uses 30 px. Exposed for controlled
+  // frontend-alignment ablations, not as a calibration.
+  int min_feature_distance = 13;
+  // Optional frontend-equivalence diagnostic: track on the raw images and
+  // convert accepted pixels into the existing rectified model frame. Off by
+  // default; requires YAML intrinsics and does not change factor semantics.
+  bool raw_tracking = false;
+  std::array<PixelMap, 3> raw_maps;
   int vision_threads = 1; // independent tracking/factor jobs; 1 = serial
   bool jump = true;
   // Healthy IMU as kinematic input; clipped groups revert to the
@@ -92,11 +113,13 @@ struct Frontend {
   std::vector<Track> tracks;
   double stamp = -1;
   uint64_t next_id = 0;
+  std::array<PixelMap, 3> raw_maps;
+  bool raw_tracking = false;
   RotationEvidence rotation;
   void track(double, int, const std::vector<cv::Mat> &,
              const std::vector<cv::Mat> &, int, std::vector<Track> &,
              const Camera *camera = nullptr, const Camera *right = nullptr,
-             const R *prediction = nullptr);
+             const R *prediction = nullptr, int min_feature_distance = 13);
 };
 struct Clone : Pose {
   double t;

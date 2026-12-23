@@ -148,6 +148,25 @@ class Node : public rclcpp::Node {
         image_calibration[1] = pair[1];
       }
     }
+    if (cfg.raw_tracking) {
+      for (int i = 0; i < 3; ++i) {
+        if (!enabled(i))
+          continue;
+        if (!yaml_intrinsics[i] || image_calibration[i].map1.empty())
+          throw std::invalid_argument(
+              "vision.raw_tracking requires YAML intrinsics with nonzero distortion");
+        const auto &m = image_calibration[i];
+        PixelMap map;
+        map.K = m.raw.K;
+        if (m.raw.D.size() < 4)
+          throw std::invalid_argument("vision.raw_tracking requires four radtan coefficients");
+        map.D = cv::Vec4d(m.raw.D[0], m.raw.D[1], m.raw.D[2], m.raw.D[3]);
+        map.R = m.rectification;
+        map.Krect = m.rectified_K;
+        map.valid = true;
+        cfg.raw_maps[i] = map;
+      }
+    }
     for (int i=0; i<4; ++i) {
       if (!enabled(i) || !yaml_intrinsics[i]) continue;
       const auto &m = image_calibration[i];
@@ -155,6 +174,9 @@ class Node : public rclcpp::Node {
                   labels[i],m.size.width,m.size.height,m.cam.fx,m.cam.fy,
                   m.cam.cx,m.cam.cy,m.map1.empty() ? "off" : "on");
     }
+    // loadIntrinsics runs after the initial Estimator construction in Node;
+    // rebuild it once so the optional raw maps reach the frontends.
+    filter = Estimator(cfg);
   }
   std::map<int64_t, Batch> queue;
   int64_t last = -1, latest = -1, clock_stamp = -1, published = -1, hold;
@@ -534,6 +556,8 @@ class Node : public rclcpp::Node {
         return invalid("image resolution differs from YAML calibration");
       c = cal.cam;
       accepted(i);
+      if (cfg.raw_tracking && i < 3)
+        return input;
       return cal.rectify(input);
     }
     if (!info[i])
@@ -968,6 +992,9 @@ public:
     cfg.jerk = declare_parameter("jerk", cfg.jerk);
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
+    cfg.min_feature_distance = startupParam(
+        "vision.min_feature_distance", cfg.min_feature_distance);
+    cfg.raw_tracking = startupParam("vision.raw_tracking", false);
     cfg.msckf_final_robust = startupParam("vision.msckf_final_robust", false);
     cfg.msckf_final_nis_ratio =
         startupParam("vision.msckf_final_nis_ratio", 1.0);

@@ -30,6 +30,9 @@ inline PinholeCalibration pinhole(int width, int height,
 struct ImageCalibration {
   Camera cam; // rectified optical -> IMU
   cv::Size size;
+  PinholeCalibration raw; // pixels as delivered
+  cv::Matx33d rectification = cv::Matx33d::eye();
+  cv::Matx33d rectified_K = cv::Matx33d::eye();
   cv::Mat map1, map2;
   cv::Mat rectify(const cv::Mat &input) const {
     if (map1.empty()) return input;
@@ -53,6 +56,9 @@ inline ImageCalibration makeImageCalibration(const PinholeCalibration &raw,
       bool remap) {
   ImageCalibration out;
   out.size=raw.size;
+  out.raw=raw;
+  out.rectification=rect;
+  out.rectified_K=K;
   R rect_eigen;
   for(int y=0;y<3;++y)
     for(int x=0;x<3;++x) rect_eigen(y,x)=rect(y,x);

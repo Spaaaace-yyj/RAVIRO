@@ -93,16 +93,39 @@ static void stereoRotation(const Camera &c,const Camera &right,
     if(cv::norm(image[j]-projected[j])>4.) ++e.rejected;
   }
 }
+cv::Point2f PixelMap::toRect(cv::Point2f p) const {
+  if (!valid) return p;
+  std::vector<cv::Point2f> in{p}, out;
+  cv::undistortPoints(in, out, cv::Mat(K), cv::Mat(D),
+                      cv::Mat(R), cv::Mat(Krect));
+  return out.empty() ? p : out[0];
+}
+cv::Point2f PixelMap::toRaw(cv::Point2f p) const {
+  if (!valid) return p;
+  const cv::Vec3d rect_ray = cv::Matx33d(Krect).inv() * cv::Vec3d(p.x, p.y, 1.);
+  const cv::Vec3d ray = cv::Matx33d(R).t() * rect_ray;
+  if (!(ray[2] > .05) || !std::isfinite(ray[0]) || !std::isfinite(ray[1]))
+    return p;
+  std::vector<cv::Point3f> object{
+      {float(ray[0] / ray[2]), float(ray[1] / ray[2]), 1.f}};
+  std::vector<cv::Point2f> out;
+  const cv::Mat rvec = cv::Mat::zeros(3, 1, CV_64F);
+  const cv::Mat tvec = cv::Mat::zeros(3, 1, CV_64F);
+  cv::projectPoints(object, rvec, tvec, cv::Mat(K), cv::Mat(D), out);
+  return out.empty() ? p : out[0];
+}
 void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
                      const std::vector<cv::Mat> &right_pyramid, int limit,
                      std::vector<Track> &done,const Camera *camera,
-                     const Camera *right,const R *prediction) {
+                     const Camera *right,const R *prediction,
+                     int min_feature_distance) {
   rotation=RotationEvidence{};
   rotation.from=stamp; rotation.to=time;
   if (current_pyramid.empty())
     return;
   const auto &img = current_pyramid[0];
-  Points p, q;
+  const bool raw = raw_tracking && id < 3 && raw_maps[id].valid;
+  Points p, p_rect, q, q_rect;
   std::vector<Track> good;
   cv::Mat mask(img.size(), CV_8U, cv::Scalar(255));
   if (!tracks.empty() && last.size() == img.size() && time - stamp < .25) {
@@ -110,12 +133,16 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
       auto it = tr.rbegin();
       if (it->camera != id)
         ++it;
-      p.push_back(it->pixel);
+      p_rect.push_back(it->pixel);
     }
+    if (raw)
+      for (auto &pt : p_rect) p.push_back(raw_maps[id].toRaw(pt));
+    else
+      p = p_rect;
     if (last_pyramid.empty()) last_pyramid = pyramid(last);
     Points seed;
     if(camera && prediction) {
-      for(auto &pt:p) {
+      for(auto &pt:p_rect) {
         const V ray=(*prediction)*camera->ray(pt.x,pt.y);
         cv::Point2f pred=pt;
         if(ray.z()>.1) {
@@ -124,22 +151,25 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
           if(!std::isfinite(pred.x)||!std::isfinite(pred.y)||
              pred.x<0||pred.y<0||pred.x>=img.cols||pred.y>=img.rows)pred=pt;
         }
-        seed.push_back(pred);
+        seed.push_back(raw ? raw_maps[id].toRaw(pred) : pred);
       }
     }
     auto ok = flow(last_pyramid, current_pyramid, p, q,seed.empty()?nullptr:&seed);
     // A stale or clipped prediction must not destroy otherwise valid tracks.
     if(!seed.empty() && std::count(ok.begin(),ok.end(),uchar(1))<.65*p.size())
       ok=flow(last_pyramid,current_pyramid,p,q);
+    q_rect.resize(q.size());
+    for (size_t i = 0; i < q.size(); ++i)
+      q_rect[i] = raw ? raw_maps[id].toRect(q[i]) : q[i];
     std::vector<double> displacement;
-    for(size_t i=0;i<p.size();++i)if(ok[i])displacement.push_back(cv::norm(p[i]-q[i]));
+    for(size_t i=0;i<p_rect.size();++i)if(ok[i])displacement.push_back(cv::norm(p_rect[i]-q_rect[i]));
     rotation.matches=int(displacement.size());
     if(!displacement.empty()) {
       std::sort(displacement.begin(),displacement.end());
       rotation.flow=displacement[displacement.size()/2];
     }
     if(camera && right && id==0) {
-      try { stereoRotation(*camera,*right,tracks,p,q,ok,rotation); }
+      try { stereoRotation(*camera,*right,tracks,p_rect,q_rect,ok,rotation); }
       catch(const cv::Exception &) { rotation.valid=false; }
     }
     for (size_t i = 0; i < tracks.size(); i++) {
@@ -148,9 +178,9 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
         done.push_back(std::move(tr));
         continue;
       }
-      tr.push_back({time, id, q[i]});
+      tr.push_back({time, id, q_rect[i]});
       good.push_back(std::move(tr));
-      cv::circle(mask, q[i], 12, 0, -1);
+      cv::circle(mask, q[i], min_feature_distance, 0, -1);
     }
   } else
     for (auto &tr : tracks)
@@ -158,22 +188,31 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
   tracks.swap(good);
   if (int(tracks.size()) < limit) {
     Points extra;
-    cv::goodFeaturesToTrack(img, extra, limit - tracks.size(), .008, 13, mask);
+    cv::goodFeaturesToTrack(img, extra, limit - tracks.size(), .008,
+                            min_feature_distance, mask);
     for (auto pt : extra) {
-      Track tr{{time, id, pt}};
+      const cv::Point2f pixel = raw ? raw_maps[id].toRect(pt) : pt;
+      Track tr{{time, id, pixel}};
       tr.id = (++next_id) * 3 + id;
       tracks.push_back(std::move(tr));
     }
   }
   if (!tracks.empty() && !right_pyramid.empty() && right_pyramid[0].size() == img.size()) {
-    p.clear();
-    for (auto &tr : tracks)
-      p.push_back(tr.back().pixel);
-    auto ok = flow(current_pyramid, right_pyramid, p, q);
-    for (size_t i = 0; i < p.size(); i++)
-      if (ok[i] && std::abs(p[i].y - q[i].y) < .9 && p[i].x - q[i].x > .65 &&
-          p[i].x - q[i].x < .35 * img.cols)
-        tracks[i].push_back({time, 1, q[i]});
+    Points left, left_rect, right_pts, right_rect;
+    for (auto &tr : tracks) {
+      const auto &pixel = tr.back().pixel;
+      left_rect.push_back(pixel);
+      left.push_back(raw ? raw_maps[id].toRaw(pixel) : pixel);
+    }
+    auto ok = flow(current_pyramid, right_pyramid, left, right_pts);
+    right_rect.resize(right_pts.size());
+    for (size_t i = 0; i < right_pts.size(); ++i)
+      right_rect[i] = raw ? raw_maps[1].toRect(right_pts[i]) : right_pts[i];
+    for (size_t i = 0; i < left_rect.size(); i++)
+      if (ok[i] && std::abs(left_rect[i].y - right_rect[i].y) < .9 &&
+          left_rect[i].x - right_rect[i].x > .65 &&
+          left_rect[i].x - right_rect[i].x < .35 * img.cols)
+        tracks[i].push_back({time, 1, right_rect[i]});
   }
   last = current_pyramid[0];
   last_pyramid = current_pyramid;
@@ -285,7 +324,8 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       const R *seed=nullptr;
       front[i].track(time, i, pyramids[i], i == 0 ? pyramids[1] : empty_pyramid,
                      cfg.features, finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
-                     cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed);
+                     cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,
+                     seed, cfg.min_feature_distance);
     }
   };
   const bool parallel_tracking = cfg.vision_threads > 1 &&
