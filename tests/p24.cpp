@@ -170,6 +170,9 @@ void testZeroRateAblation() {
 }
 } // namespace
 int main() {
+  Config defaults;
+  check(!defaults.gauge_reset_landmarks && defaults.gauge_reset_msckf,
+        "P24-D defaults: landmark gauge reset off, MSCKF gauge reset on");
   testLedgerQueue();
   testEventsDoNotChangeEstimate();
   testZeroRateAblation();

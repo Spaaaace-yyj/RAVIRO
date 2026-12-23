@@ -40,7 +40,10 @@ struct Config {
   bool gauge_consistency = false;
   bool gauge_projection = true;
   bool gauge_reset = true;
-  bool gauge_reset_landmarks = true;
+  // P24-D: landmark H has an exact gauge nullspace (measured |H*N| ~1e-11).
+  // Applying the covariance-only gauge reset to every landmark update corrupted
+  // yaw on the real bag; keep the reset for multi-clone structureless updates.
+  bool gauge_reset_landmarks = false;
   bool gauge_reset_msckf = true;
   double visual_gyro_bias_gain = 1.;
   // P2.3: opt-in stereo relative-rotation verification,

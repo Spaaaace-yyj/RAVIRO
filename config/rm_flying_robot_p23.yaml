@@ -135,6 +135,7 @@ raviro:
       innovation_gate: true
       rotation_tracking: true   # 双目 PnP 旋转一致性检查（保留 P2.2 LK）
       gauge_consistency: true   # 约束迭代 Jacobian 与误差重置的全局平移/航向不可观方向
+      gauge_reset_landmarks: false # P24-D: map landmark H*N~0; covariance-only reset corrupted yaw
       gyro_bias_gain: 1.0      # 默认完整更新；0.25 为可选消融，0=仅诊断
       track_update_sec: 0.12
       max_factor_tracks: 100

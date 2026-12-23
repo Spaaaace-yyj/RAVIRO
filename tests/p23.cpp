@@ -125,7 +125,10 @@ Result replay(bool p23) {
   Config c;
   c.hybrid_imu=true;c.persistent_vision=true;c.visual_innovation_gate=true;
   c.camera_enabled[2]=false;c.tof_enabled=false;c.features=90;c.window=10;
-  c.landmarks_per_camera=18;c.gauge_consistency=true;c.visual_gyro_bias_gain=1.;
+  // P24-D: keep the historical P2.3 landmark gauge reset for this older
+  // regression. The new default (landmark reset off) is covered by P22/P24
+  // and the same-bag A7Z runs.
+  c.landmarks_per_camera=18;c.gauge_consistency=true;c.gauge_reset_landmarks=true;c.visual_gyro_bias_gain=1.;
   c.rotation_tracking=c.gyro_bias_guard=p23;c.init_duration=p23?1.:.15;
   c.gyro_bias_static_sigma=.1;
   Estimator e(c);
