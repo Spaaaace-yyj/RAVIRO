@@ -719,6 +719,31 @@ class Node : public rclcpp::Node {
         << " visual_dr=" << s.visual_dr
         << " gauge_consistency=" << f.cfg.gauge_consistency
         << " gyro_bias_gain=" << f.cfg.visual_gyro_bias_gain
+        << " rotation_tracking=" << f.cfg.rotation_tracking
+        << " gyro_bias_guard=" << f.cfg.gyro_bias_guard
+        << " pnp_valid=" << s.rotation.valid
+        << " pnp_matches=" << s.rotation.candidates
+        << " pnp_inliers=" << s.rotation.inliers
+        << " pnp_rejected=" << s.rotation.rejected
+        << " pnp_reproj=" << s.rotation.reprojection
+        << " temporal_flow_px=" << s.rotation.flow
+        << " rotation_dt=" << s.rotation.to-s.rotation.from
+        << " rotation_gyro_err_x=" << s.rotation_gyro_error.x()
+        << " rotation_gyro_err_y=" << s.rotation_gyro_error.y()
+        << " rotation_gyro_err_z=" << s.rotation_gyro_error.z()
+        << " bias_anchor_x=" << s.bias_anchor.x()
+        << " bias_anchor_y=" << s.bias_anchor.y()
+        << " bias_anchor_z=" << s.bias_anchor.z()
+        << " bias_candidate_x=" << s.bias_candidate.x()
+        << " bias_candidate_y=" << s.bias_candidate.y()
+        << " bias_candidate_z=" << s.bias_candidate.z()
+        << " bias_uncertainty_x=" << s.bias_uncertainty.x()
+        << " bias_uncertainty_y=" << s.bias_uncertainty.y()
+        << " bias_uncertainty_z=" << s.bias_uncertainty.z()
+        << " bias_evidence=" << s.bias_evidence
+        << " bias_confirmed=" << s.bias_confirmed
+        << " angular_static=" << s.angular_static
+        << " zero_rate_updates=" << s.zero_rate_updates
         << " imu_input_mask=" << f.output.input_mask
         << " bg_x=" << f.output.x.bg.x() << " bg_y=" << f.output.x.bg.y()
         << " bg_z=" << f.output.x.bg.z()
@@ -919,6 +944,10 @@ public:
     cfg.visual_innovation_gate = startupParam("vision.innovation_gate", false);
     cfg.gauge_consistency = startupParam("vision.gauge_consistency", false);
     cfg.visual_gyro_bias_gain = startupParam("vision.gyro_bias_gain", 1.);
+    cfg.rotation_tracking = startupParam("vision.rotation_tracking", false);
+    cfg.gyro_bias_guard = startupParam("imu.gyro_bias_guard", false);
+    cfg.gyro_bias_guard_band = startupParam("imu.gyro_bias_guard_band", .0005);
+    cfg.gyro_bias_static_sigma = startupParam("imu.gyro_bias_static_sigma", .02);
     cfg.track_update_sec = startupParam("vision.track_update_sec", .12);
     cfg.max_factor_tracks = startupParam("vision.max_factor_tracks", 80);
     fast_enabled = startupParam("compute.fast_prediction", false);
@@ -1082,8 +1111,10 @@ public:
                 "opencv_threads=%d max_visual_lag=%.1fms",
                 cfg.vision_threads, cv::getNumThreads(), max_lag);
     RCLCPP_INFO(get_logger(),
-                "[START] hybrid_input=%d gauge_consistency=%d gyro_bias_gain=%.3f",
-                int(cfg.hybrid_imu), int(cfg.gauge_consistency), cfg.visual_gyro_bias_gain);
+                "[START] hybrid_input=%d gauge_consistency=%d gyro_bias_gain=%.3f "
+                "rotation_tracking=%d gyro_bias_guard=%d init_duration=%.2fs",
+                int(cfg.hybrid_imu), int(cfg.gauge_consistency), cfg.visual_gyro_bias_gain,
+                int(cfg.rotation_tracking), int(cfg.gyro_bias_guard), cfg.init_duration);
     RCLCPP_INFO(get_logger(),
                 "[START] RAVIRO window=%d features=%d reorder=%.0fms "
                 "accel_limit=%.2f gyro_limit=%.2f jump=%s log_period=%.1fs",

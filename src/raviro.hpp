@@ -38,6 +38,12 @@ struct Config {
   // and covariance reset; conservative partial update of gyro bias.
   bool gauge_consistency = false;
   double visual_gyro_bias_gain = 1.;
+  // P2.3: opt-in rotation-seeded flow, stereo geometric verification,
+  // stationary angular-rate updates, and corroboration of visual bias gains.
+  bool rotation_tracking = false, gyro_bias_guard = false;
+  double gyro_bias_guard_band = .0005; // rad/s: tolerated unsupported change
+  double gyro_bias_static_sigma = .02; // rad/s: physical residual angular motion
+
   double track_update_sec = .12;
   int max_factor_tracks = 80;
   std::array<bool, 3> camera_enabled{true, true, true};
@@ -56,14 +62,23 @@ struct Track : std::vector<Sample> {
   using std::vector<Sample>::vector;
   uint64_t id = 0;
 };
+struct RotationEvidence {
+  double from = -1., to = -1., flow = -1., reprojection = -1., translation = -1.;
+  int matches = 0, candidates = 0, inliers = 0, rejected = 0;
+  bool valid = false;
+  R delta = R::Identity(); // relative body rotation R_from^T R_to
+};
 struct Frontend {
   cv::Mat last;
   std::vector<cv::Mat> last_pyramid;
   std::vector<Track> tracks;
   double stamp = -1;
   uint64_t next_id = 0;
+  RotationEvidence rotation;
   void track(double, int, const std::vector<cv::Mat> &,
-             const std::vector<cv::Mat> &, int, std::vector<Track> &);
+             const std::vector<cv::Mat> &, int, std::vector<Track> &,
+             const Camera *camera = nullptr, const Camera *right = nullptr,
+             const R *prediction = nullptr);
 };
 struct Clone : Pose {
   double t;
@@ -99,16 +114,41 @@ struct Estimate {
   bool gauge_consistency = false;
   M gaugeBasis(const V &origin) const;
   void correct(const D &, bool reset_covariance = true);
-  void limitGyroBiasDelta(D &delta, double gain) const;
+  void limitGyroBiasDelta(D &delta, const V &gain) const;
+  void limitGyroBiasDelta(D &delta, double gain) const { limitGyroBiasDelta(delta,V::Constant(gain)); }
   // KT is the unconstrained optimal gain transpose on entry. For visual
   // updates only, return a partial gain and add the exact Joseph excess
   // covariance on top of the optimal posterior (if posterior != nullptr).
-  void limitGyroBiasGain(M &KT, const M &S, double gain, M *posterior) const;
+  void limitGyroBiasGain(M &KT, const M &S, const V &gain, M *posterior) const;
+  void limitGyroBiasGain(M &KT, const M &S, double gain, M *posterior) const {
+    limitGyroBiasGain(KT,S,V::Constant(gain),posterior);
+  }
   void update(const M &, const D &, double sigma, double gyro_bias_gain = 1.);
+  void update(const M &, const D &, double sigma, const V &gyro_bias_gain);
+  bool zeroAngularRate(double sigma);
   int updateImu(const V &gyro, const V &accel, const Config &);
   void clone(double);
   void pop();
   void erasePose(size_t);
+};
+// Bounded raw-IMU history and independent stereo rotation evidence. PnP
+// never enters the EKF as an additional pose measurement (same pixels).
+struct GyroReading { double t; V g, a; };
+struct BiasEvidence { double t; V candidate; };
+struct GyroGuard {
+  std::deque<GyroReading> samples;
+  std::deque<BiasEvidence> evidence;
+  std::deque<RotationEvidence> quiet_rotations;
+  V anchor = V::Zero(), candidate = V::Zero(), uncertainty = V::Constant(1.);
+  bool calibrated = false, confirmed = false;
+  double still_since = -1., still_last = -1., last_update = -1.;
+  int static_updates = 0;
+  void push(double, const V &, const V &, const Config &);
+  bool integrate(double from, double to, const V &bias, R &delta, R &J) const;
+  bool stationary(double, double duration, V &mean, V &acc_mean) const;
+  void observe(const RotationEvidence &, const Config &);
+  bool staticReady(double t) const;
+  V gain(const V &bias, const V &delta, const Config &) const;
 };
 struct Stats {
   int clips = 0, events = 0, planes = 0, stereo = 0, mono = 0, right = 0,
@@ -122,6 +162,12 @@ struct Stats {
   V visual_dtheta = V::Zero(), visual_delta_bg = V::Zero(),
     visual_delta_ba = V::Zero();
   double tracking_ms = 0, map_ms = 0, factor_ms = 0;
+  RotationEvidence rotation;
+  V rotation_gyro_error = V::Zero(), bias_anchor = V::Zero(),
+    bias_candidate = V::Zero(), bias_uncertainty = V::Zero();
+  bool bias_confirmed = false, angular_static = false;
+  int bias_evidence = 0, zero_rate_updates = 0;
+
   double visual_dp = 0, visual_dv = 0, visual_dr = 0;
   std::array<int, 3> features = {0, 0, 0};
   // Current-time accepted tracks, grouped by the reference camera.
@@ -145,6 +191,12 @@ struct Estimator {
   double t = -1;
   bool ready = false, scale = false;
   void imu(double, const V &, const V &);
+  // Single frame-level trust decision for each visual update; covariance
+  // uses exactly the same partial gain as the nominal correction.
+  V visualBiasGain(const Estimate &,const D &) const;
+  void visualUpdate(Estimate &,const M &,const D &,double);
+  GyroGuard gyro_guard;
+
   void range(double, const cv::Mat &);
   void images(double, const std::array<cv::Mat, 3> &);
   std::string health() const;

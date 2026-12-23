@@ -211,15 +211,15 @@ void Estimate::correct(const D &dx, bool reset_covariance) {
     }
   }
 }
-void Estimate::limitGyroBiasDelta(D &delta, double gain) const {
-  if (gain == 1.) return;
-  const V diff = (gain-1.)*delta.segment<3>(15);
+void Estimate::limitGyroBiasDelta(D &delta, const V &gain) const {
+  if (gain.isOnes(0.)) return;
+  const V diff = (gain.array()-1.)*delta.segment<3>(15).array();
   delta.segment<3>(15) += diff;
   if ((input_mask&7)==7) delta.segment<3>(12) -= diff;
 }
-void Estimate::limitGyroBiasGain(M &KT, const M &S, double gain, M *posterior) const {
-  if (gain == 1.) return;
-  const M E = (gain-1.)*KT.middleCols(15,3);
+void Estimate::limitGyroBiasGain(M &KT, const M &S, const V &gain, M *posterior) const {
+  if (gain.isOnes(0.)) return;
+  const M E = KT.middleCols(15,3)*(gain-V::Ones()).asDiagonal();
   KT.middleCols(15,3) += E;
   // In a healthy gyro group, w+bg is the latest measured input.
   // Preserve the sum of gains, including their covariance cross-blocks.
@@ -236,6 +236,9 @@ void Estimate::limitGyroBiasGain(M &KT, const M &S, double gain, M *posterior) c
   }
 }
 void Estimate::update(const M &H, const D &innovation, double sigma, double gyro_bias_gain) {
+  update(H,innovation,sigma,V::Constant(gyro_bias_gain));
+}
+void Estimate::update(const M &H, const D &innovation, double sigma, const V &gyro_bias_gain) {
   if (!H.rows())
     return;
   M C = P * H.transpose(), S = H * C;
@@ -253,6 +256,26 @@ void Estimate::update(const M &H, const D &innovation, double sigma, double gyro
   limitGyroBiasGain(KT,S,gyro_bias_gain,&P);
   P = ((P + P.transpose()) * .5).eval();
   correct(dx);
+}
+// A verified stationary interval provides the independent physical
+// constraint true angular rate=0; the raw gyro sample was already used
+// to construct w. Observe w, NOT the same raw gyro again as independent data.
+bool Estimate::zeroAngularRate(double sigma) {
+  if ((input_mask & 7)!=7 || jump.size() || !x.w.allFinite()) return false;
+  const M C=P.middleCols(12,3);
+  R S=P.block<3,3>(12,12); S.diagonal().array()+=sigma*sigma;
+  Eigen::LDLT<R> solver(S);
+  if (!solver.isPositive()) return false;
+  const V residual=-x.w;
+  // A sudden actual movement immediately disables the zero-rate update.
+  if (residual.dot(solver.solve(residual))>11.35) return false;
+  const M KT=solver.solve(C.transpose());
+  const D dx=KT.transpose()*residual;
+  if (!dx.allFinite()) return false;
+  P.noalias()-=C*KT;
+  P=((P+P.transpose())*.5).eval();
+  correct(dx);
+  return true;
 }
 int Estimate::updateImu(const V &g, const V &a, const Config &cfg) {
   // In the healthy group, replace the old rate with the current input
@@ -398,6 +421,10 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.angular > 0 && cfg.pixel_sigma > 0 &&
         cfg.gyro_sigma > 0 && cfg.accel_sigma > 0 &&
         cfg.visual_gyro_bias_gain >= 0. && cfg.visual_gyro_bias_gain <= 1. &&
+        cfg.gyro_bias_guard_band > 0. && cfg.gyro_bias_guard_band <= .01 &&
+        cfg.gyro_bias_static_sigma > 0. &&
+        (!cfg.gyro_bias_guard || (cfg.hybrid_imu && cfg.persistent_vision &&
+                                  cfg.rotation_tracking && cfg.stereo_enabled())) &&
         cfg.init_duration >= .15 && cfg.init_duration <= 5. && cfg.window >= 3 &&
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
@@ -434,6 +461,17 @@ void Estimator::advance(double stamp, bool before_imu) {
   decide();
 }
 void Estimator::imu(double time, const V &g, const V &a) {
+  if (cfg.gyro_bias_guard) gyro_guard.push(time,g,a,cfg);
+  if (!ready && cfg.gyro_bias_guard) {
+    V bg,acc;
+    if (!gyro_guard.stationary(time,cfg.init_duration,bg,acc)) return;
+    prior.x.rot=Eigen::Quaterniond::FromTwoVectors(acc,V::UnitZ()).toRotationMatrix();
+    prior.x.bg=bg;
+    gyro_guard.anchor=bg;
+    gyro_guard.calibrated=true;
+    stats.init_samples=int(gyro_guard.samples.size());
+    output=prior; ready=true;t=time;
+  }
   if (!ready) {
     if (!a.allFinite() || !g.allFinite() || g.norm() > .08 ||
         std::abs(a.norm() - 9.81) > .22 || time - last_init > .05 ||
@@ -494,6 +532,20 @@ void Estimator::imu(double time, const V &g, const V &a) {
         if (mask & (1 << i)) ++stats.used_axes;
       }
       if (mask) stats.imu = time;
+      if (cfg.gyro_bias_guard && mask==63 && !prior.jump.size() &&
+          gyro_guard.staticReady(time) && time-gyro_guard.last_update>=.019 &&
+          g.norm()<.08 && std::abs(a.norm()-9.81)<.30) {
+        gyro_guard.last_update=time;
+        if (prior.zeroAngularRate(cfg.gyro_bias_static_sigma)) {
+          gyro_guard.anchor=prior.x.bg;
+          ++gyro_guard.static_updates;
+        }
+      }
+      if (cfg.gyro_bias_guard) {
+        stats.bias_anchor=gyro_guard.anchor;
+        stats.angular_static=gyro_guard.staticReady(time);
+        stats.zero_rate_updates=gyro_guard.static_updates;
+      }
     }
   }
   if (cfg.persistent_vision) output = prior;

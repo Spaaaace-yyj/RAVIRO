@@ -112,7 +112,7 @@ bool Estimator::promote(const Track &tr) {
   prior.augmentLandmark({tr.id, X, camera}, W, noise);
   M H = M::Zero(rows, prior.P.cols());
   H.leftCols(J.cols()) = Jp.bottomRows(rows);
-  prior.update(H, rp.tail(rows), cfg.pixel_sigma, cfg.visual_gyro_bias_gain);
+  visualUpdate(prior,H,rp.tail(rows),cfg.pixel_sigma);
   stats.map_added++;
   return true;
 }
@@ -143,7 +143,7 @@ bool Estimator::observeLandmark(const Track &tr) {
     // 99% two-dimensional innovation gate, with an absolute gross match gate.
     if (!solver.isPositive() || r.norm() > 8 || r.dot(solver.solve(r)) > 9.21)
       continue;
-    prior.update(H, r, sigma, cfg.visual_gyro_bias_gain);
+    visualUpdate(prior,H,r,sigma);
     used++;
     stereo |= u.camera != prior.landmarks[id].camera;
   }

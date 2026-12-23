@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/calib3d.hpp>
+#include <limits>
 #include <opencv2/video/tracking.hpp>
 namespace raviro {
 using Points = std::vector<cv::Point2f>;
@@ -15,21 +17,88 @@ static std::vector<cv::Mat> pyramid(const cv::Mat &img) {
 }
 static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
                                const std::vector<cv::Mat> &b,
-                               const Points &p, Points &q) {
+                               const Points &p, Points &q, const Points *seed = nullptr) {
   Points back;
   std::vector<uchar> ok, reverse;
   std::vector<float> err, err2;
-  cv::calcOpticalFlowPyrLK(a, b, p, q, ok, err, {19, 19}, 3);
-  cv::calcOpticalFlowPyrLK(b, a, q, back, reverse, err2, {19, 19}, 3);
+  const int level=seed?1:3;
+  if(seed) q=*seed;
+  cv::calcOpticalFlowPyrLK(a, b, p, q, ok, err, {19, 19}, level,
+                         cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,30,.01),
+                         seed?cv::OPTFLOW_USE_INITIAL_FLOW:0);
+  if(seed) back=p;
+  cv::calcOpticalFlowPyrLK(b, a, q, back, reverse, err2, {19, 19}, level,
+                         cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,30,.01),
+                         seed?cv::OPTFLOW_USE_INITIAL_FLOW:0);
   for (size_t i = 0; i < p.size(); i++)
     ok[i] = ok[i] && reverse[i] && cv::norm(p[i] - back[i]) < .8 &&
             err[i] < 24 && q[i].x >= 4 && q[i].y >= 4 && q[i].x < b[0].cols - 4 &&
             q[i].y < b[0].rows - 4;
   return ok;
 }
+// Independent metric PnP from PREVIOUS stereo depths and current left
+// pixels. Used for diagnostics and outlier rejection only; no duplicate
+// pose observation in the filter. Camera calibration is rectified here.
+static void stereoRotation(const Camera &c,const Camera &right,
+    const std::vector<Track> &tracks,const Points &p,const Points &q,
+    std::vector<uchar> &ok,RotationEvidence &e) {
+  const V baseline=c.rot.transpose()*(right.p-c.p);
+  if(baseline.x()<=.01 || baseline.tail<2>().norm()>.002 ||
+     (c.rot.transpose()*right.rot-R::Identity()).norm()>.01 ||
+     std::abs(c.fx-right.fx)>.1 || std::abs(c.cx-right.cx)>.1) return;
+  std::vector<cv::Point3f> object;
+  Points image;std::vector<size_t> ids;std::vector<double> errors;
+  for(size_t i=0;i<tracks.size();++i) {
+    if(!ok[i] || tracks[i].size()<2)continue;
+    const auto &tr=tracks[i];const auto &r=tr.back();
+    if(r.camera!=1 || r.t!=e.from)continue;
+    const auto &l=tr[tr.size()-2];
+    if(l.camera!=0 || l.t!=e.from)continue;
+    const double disparity=l.pixel.x-r.pixel.x;
+    if(disparity<2.5 || std::abs(l.pixel.y-r.pixel.y)>.9)continue;
+    const V X=c.ray(p[i].x,p[i].y)*(c.fx*baseline.x()/disparity);
+    if(X.z()<.15 || X.z()>10.)continue;
+    object.emplace_back(X.x(),X.y(),X.z());image.push_back(q[i]);ids.push_back(i);
+  }
+  e.candidates=int(ids.size());if(ids.size()<20)return;
+  cv::Mat rv,tv,inliers;
+  const cv::Mat K=(cv::Mat_<double>(3,3)<<c.fx,0,c.cx,0,c.fy,c.cy,0,0,1);
+  if(!cv::solvePnPRansac(object,image,K,cv::noArray(),rv,tv,false,35,2.5,.99,inliers,cv::SOLVEPNP_EPNP))return;
+  e.inliers=inliers.rows;
+  if(e.inliers<20 || e.inliers<.65*ids.size())return;
+  std::vector<cv::Point3f> goodX;Points goodQ;
+  double minx=1e9,maxx=-1e9,miny=1e9,maxy=-1e9;
+  for(int i=0;i<inliers.rows;++i) {
+    int j=inliers.at<int>(i);goodX.push_back(object[j]);goodQ.push_back(image[j]);
+    minx=std::min(minx,double(image[j].x));maxx=std::max(maxx,double(image[j].x));
+    miny=std::min(miny,double(image[j].y));maxy=std::max(maxy,double(image[j].y));
+  }
+  if(maxx-minx<.35*c.fx || maxy-miny<.25*c.fy)return;
+  if(!cv::solvePnP(goodX,goodQ,K,cv::noArray(),rv,tv,true,cv::SOLVEPNP_ITERATIVE))return;
+  cv::Mat rot;cv::Rodrigues(rv,rot);R Rcp;
+  for(int i=0;i<3;++i)for(int j=0;j<3;++j)Rcp(i,j)=rot.at<double>(i,j);
+  Points projected;cv::projectPoints(object,rv,tv,K,cv::noArray(),projected);
+  for(int i=0;i<inliers.rows;++i) {
+    int j=inliers.at<int>(i);errors.push_back(cv::norm(image[j]-projected[j]));
+  }
+  std::sort(errors.begin(),errors.end());
+  e.reprojection=errors[errors.size()/2];e.translation=cv::norm(tv);
+  e.delta=c.rot*Rcp.transpose()*c.rot.transpose();
+  e.valid=e.delta.allFinite() && std::isfinite(e.translation) &&
+          e.reprojection<1.5 && Eigen::AngleAxisd(e.delta).angle()<.7 &&
+          e.translation<1.;
+  if(e.valid) for(size_t j=0;j<ids.size();++j) {
+    // Previous depth uncertainty grows as disparity shrinks. Reject only
+    // strong incompatibility, not every RANSAC non-inlier.
+    if(cv::norm(image[j]-projected[j])>4.) {ok[ids[j]]=0;++e.rejected;}
+  }
+}
 void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
                      const std::vector<cv::Mat> &right_pyramid, int limit,
-                     std::vector<Track> &done) {
+                     std::vector<Track> &done,const Camera *camera,
+                     const Camera *right,const R *prediction) {
+  rotation=RotationEvidence{};
+  rotation.from=stamp; rotation.to=time;
   if (current_pyramid.empty())
     return;
   const auto &img = current_pyramid[0];
@@ -44,7 +113,35 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
       p.push_back(it->pixel);
     }
     if (last_pyramid.empty()) last_pyramid = pyramid(last);
-    auto ok = flow(last_pyramid, current_pyramid, p, q);
+    Points seed;
+    if(camera && prediction) {
+      for(auto &pt:p) {
+        const V ray=(*prediction)*camera->ray(pt.x,pt.y);
+        cv::Point2f pred=pt;
+        if(ray.z()>.1) {
+          pred={float(camera->fx*ray.x()/ray.z()+camera->cx),
+                float(camera->fy*ray.y()/ray.z()+camera->cy)};
+          if(!std::isfinite(pred.x)||!std::isfinite(pred.y)||
+             pred.x<0||pred.y<0||pred.x>=img.cols||pred.y>=img.rows)pred=pt;
+        }
+        seed.push_back(pred);
+      }
+    }
+    auto ok = flow(last_pyramid, current_pyramid, p, q,seed.empty()?nullptr:&seed);
+    // A stale or clipped prediction must not destroy otherwise valid tracks.
+    if(!seed.empty() && std::count(ok.begin(),ok.end(),uchar(1))<.65*p.size())
+      ok=flow(last_pyramid,current_pyramid,p,q);
+    std::vector<double> displacement;
+    for(size_t i=0;i<p.size();++i)if(ok[i])displacement.push_back(cv::norm(p[i]-q[i]));
+    rotation.matches=int(displacement.size());
+    if(!displacement.empty()) {
+      std::sort(displacement.begin(),displacement.end());
+      rotation.flow=displacement[displacement.size()/2];
+    }
+    if(camera && right && id==0) {
+      try { stereoRotation(*camera,*right,tracks,p,q,ok,rotation); }
+      catch(const cv::Exception &) { rotation.valid=false; }
+    }
     for (size_t i = 0; i < tracks.size(); i++) {
       auto &tr = tracks[i];
       if (!ok[i]) {
@@ -180,9 +277,20 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   });
   std::array<std::vector<Track>, 3> finished;
   auto track = [&](int i) {
-    if (!usable[i].empty())
+    if (!usable[i].empty()) {
+      R prediction;const R *seed=nullptr;
+      if(cfg.rotation_tracking && (prior.input_mask&7)==7) {
+        auto old=std::find_if(prior.poses.begin(),prior.poses.end(),
+                              [&](const Clone &p){return p.t==front[i].stamp;});
+        if(old!=prior.poses.end()) {
+          prediction=cam[i].rot.transpose()*prior.x.rot.transpose()*old->rot*cam[i].rot;
+          seed=&prediction;
+        }
+      }
       front[i].track(time, i, pyramids[i], i == 0 ? pyramids[1] : empty_pyramid,
-                     cfg.features, finished[i]);
+                     cfg.features, finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
+                     cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed);
+    }
   };
   const bool parallel_tracking = cfg.vision_threads > 1 &&
                                  !usable[0].empty() && !usable[2].empty();
@@ -216,6 +324,25 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       f.tracks.clear();
       f.last.release();
       f.last_pyramid.clear();
+    }
+    if(i==0 && cfg.rotation_tracking) {
+      stats.rotation=usable[0].empty()?RotationEvidence{}:f.rotation;
+      if(usable[0].empty())stats.rotation.to=time;
+      if(cfg.gyro_bias_guard) {
+        gyro_guard.observe(stats.rotation,cfg);
+        stats.rotation_gyro_error.setZero();
+        R raw,J;
+        if(stats.rotation.valid && gyro_guard.integrate(stats.rotation.from,time,prior.x.bg,raw,J)) {
+          Eigen::AngleAxisd d(raw.transpose()*stats.rotation.delta);
+          stats.rotation_gyro_error=d.axis()*d.angle();
+        }
+        stats.bias_anchor=gyro_guard.anchor;
+        stats.bias_candidate=gyro_guard.candidate;
+        stats.bias_uncertainty=gyro_guard.uncertainty;
+        stats.bias_evidence=int(gyro_guard.evidence.size());
+        stats.bias_confirmed=gyro_guard.confirmed;
+        stats.angular_static=gyro_guard.staticReady(time);
+      }
     }
     for (const auto &tr : f.tracks)
       for (auto it = tr.rbegin(); it != tr.rend() && it->t == time; ++it)
