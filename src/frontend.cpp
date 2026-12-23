@@ -180,7 +180,10 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
       }
       tr.push_back({time, id, q_rect[i]});
       good.push_back(std::move(tr));
-      cv::circle(mask, q[i], min_feature_distance, 0, -1);
+      // Preserve the historical 12 px mask when the default detector spacing
+      // (13 px) is used; larger explicit spacings use the same radius for both.
+      cv::circle(mask, q[i],
+                 min_feature_distance > 13 ? min_feature_distance : 12, 0, -1);
     }
   } else
     for (auto &tr : tracks)
