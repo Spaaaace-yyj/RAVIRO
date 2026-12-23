@@ -390,6 +390,17 @@ P2.1 实测同一输入包健康 IMU 模式的第二次回归航向误差仍约 
   既有合成回归；`vision.gauge_reset_landmarks=true` 可恢复逐路标协方差
   重置。详见
   [P24-D 审查报告](docs/reviews/2026-12-23_e17d728.md)。
+  **P24-E 实测更新**：结构无关 `fuse` 的 pass1 现按 factor 当前 linearization
+  state 计算 gauge basis（固定 prior origin），在映射回 prior error
+  coordinates 之前完成 gauge projection；`z` 使用未投影的经映射 Jacobian，
+  H/QR 使用投影后的 Jacobian。这样消除了 pass1 `H*N` 的基不匹配，但保留
+  两轮重线性化，不是完整 FEJ。A7Z 同包 3 次回放中位：final yaw `10.33°`
+  （9.14–11.27°）、第二圈 `10.37°`、final 水平/3D `0.609/1.239 m`；P24-D
+  对照为 `11.57°`、`11.10°`、`0.853/1.365 m`。最终相对 VINS gap 为
+  yaw `13.29°`、水平 `-0.043 m`（RAVIRO 更好）、3D `+0.059 m`。严格账本
+  MSCKF 世界-Z 贡献中位仍 `5.25°`，NIS p95 仍约 `123`，未达到阶段
+  ≤9°/MSCKF≤2.5° 目标；不能宣称 yaw 根因全部消除。见
+  [P24-E 审查报告](docs/reviews/2026-12-23_9d5906b.md)。
 - `vision.gyro_bias_gain`：只对视觉 MSCKF 和路标更新的陀螺零偏
   增益进行部分更新。不把减小的增益错误地当作完整后验，使用
   精确 Joseph 等价式 P(K')=P(K)+(K'-K)S(K'-K)^T。

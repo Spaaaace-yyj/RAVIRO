@@ -10,6 +10,7 @@
 - **P2.3 bias guard**（bias.cpp）：从先前双目深度/当前左图通过 PnP 求相对 body 旋转 $R_i^T R_j$，对短 IMU 窗口逐步预积分。对右扰动，bias Jacobian 递推 $J_{k+1}=U_k^T J_k-h_k J_r(\phi_k)$，PnP/IMU 相对残差只作门控证据而非独立观测。稳健中位/MAD、时间跨度、两半方向一致及有效性检验按轴判断；1 为不可信 uncertainty sentinel。没有可信证据时以独立静止 IMU 均值为 anchor 约束视觉 bias 增益，可信时最多向 anchor ±0.002 rad/s 扩张；默认保护带0.0005 rad/s。只限制视觉增量，不锁死 physics/IMU 与静止校准。增益变化用同一 nominal/posterior K，Joseph excess 保留正确协方差；健康 gyro 保持相应 w+bg 增益关系。饱和、冲击、已确认静止时不进行视觉 bias 学习。
 - **静止零角速率**：P23 初始化用连续1s IMU统计窗口（实际第一被消费样本可能非录包第一样本）；静止时另要求低视觉流、PnP 累计旋转和安静 IMU，不能以加速度模长单独判定。约50Hz有条件的软约束 w=0，其更新仅限角速度与 bg 块，保留部分增益的完整协方差；不强制位置/速度或历史姿态回零。独立原始 IMU 静止均值缓慢更新 anchor，不用视觉后验做自反馈。仅21次零速率更新在本次实测触发，静止覆盖不足待审计。
 - **实测更重要的误差通道**：P23 的在线 bg_z 最小 -0.00144 rad/s，显著好于 P22 -0.01365；但完整 yaw 第二圈仍20.04°；独立积分 P23 日志 bg 得1.87°，近似逐视觉事件投影世界Z的修正累计约+17.02°。P24-D 首先分解 map/structureless/propagation/gyro 路径，检查 H*N、F*N、reset、QR/重投影、w+bg、重复观测和真实时间戳，不把现象当作已证明单一模块存在 bug。不要继续盲调 bias gain，不要强行抹掉 yaw 修正；保留 P2.3 的 LK，浅层旋转预测和 PnP 硬删特征试验已回退。
+- **P24-E 结构无关 gauge 参考修复**：`Estimator::fuse` 的两轮 pass 分别按 factor 当前 linearization state 计算 gauge basis（固定 prior origin），在映射回 prior error coordinates 前做 gauge projection；`z` 用未投影的经映射 Jacobian，`H/QR` 用投影后的 Jacobian。修复了 pass1 复用 prior `N` 的基不匹配，保留两轮重线性化而非完整 FEJ。A7Z 同包 3 次中位 final/第二圈 yaw 10.33/10.37°（P24-D 11.57/11.10°），final 水平/3D 0.609/1.239 m（P24-D 0.853/1.365 m），但 MSCKF 世界-Z 贡献仍 5.25°、NIS p95≈123，未满足 ≤9°/≤2.5° 阶段目标；见 `docs/reviews/2026-12-23_9d5906b.md`。
 
 当前实机配置窗口10 clone、120特征/相机、18成熟路标；独立单目和 ToF关闭；实际未验证 A7Z 性能、完整冲击工况和恢复/飞控安全。历史文档中的默认值是相应早期配置，不是 P23 的实际值。
 
