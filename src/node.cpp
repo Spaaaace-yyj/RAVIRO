@@ -113,6 +113,8 @@ class Node : public rclcpp::Node {
   // When recovering from load, retain the newest complete eligible pair
   // rather than spending the remaining budget on obsolete stereo work.
   bool coalesce_stereo = false;
+  int frame_stride = 1;
+  uint64_t visual_pair_counter = 0, stride_skipped = 0;
   Pose imuFromSensor(int i) const {
     const auto &b = mounts.at(imu_frame);
     const auto &p = mounts.at(names[i]);
@@ -716,6 +718,18 @@ class Node : public rclcpp::Node {
         reset();
       last = entry.key();
       pairStereo(last, entry.mapped());
+      // Optional deterministic stereo-pair decimation.  This is based on the
+      // arrival pair index, not wall-clock backlog, so a replay selects the
+      // same image frames regardless of CPU load.
+      if (frame_stride > 1 && entry.mapped().image[0] && entry.mapped().image[1]) {
+        const bool keep = visual_pair_counter % uint64_t(frame_stride) == 0;
+        ++visual_pair_counter;
+        if (!keep) {
+          entry.mapped().image[0].reset();
+          entry.mapped().image[1].reset();
+          ++stride_skipped;
+        }
+      }
       // On real hardware discard excessively old camera work as a whole
       // stereo pair, but retain IMU and ToF measurements at this timestamp.
       const bool old_pair = entry.mapped().image[0] && entry.mapped().image[1];
@@ -1015,13 +1029,17 @@ public:
     cfg.max_factor_tracks = startupParam("vision.max_factor_tracks", 80);
     fast_enabled = startupParam("compute.fast_prediction", false);
     coalesce_stereo = startupParam("compute.coalesce_stereo", false);
+    frame_stride = startupParam("compute.frame_stride", 1);
     cfg.vision_threads = startupParam("compute.vision_threads", 1);
     const int opencv_threads = startupParam("compute.opencv_threads", 1);
     const double max_lag = startupParam("compute.max_visual_lag_ms", 0.);
     if (cfg.vision_threads < 1 || cfg.vision_threads > 8 ||
         opencv_threads < 1 || opencv_threads > 8 ||
-        !std::isfinite(max_lag) || max_lag < 0 || max_lag > 5000)
-      throw std::invalid_argument("compute: threads must be 1..8, max_visual_lag_ms 0..5000");
+        !std::isfinite(max_lag) || max_lag < 0 || max_lag > 5000 ||
+        frame_stride < 1 || frame_stride > 4)
+      throw std::invalid_argument(
+          "compute: threads must be 1..8, max_visual_lag_ms 0..5000, "
+          "frame_stride 1..4");
 #ifndef _OPENMP
     if (cfg.vision_threads > 1)
       RCLCPP_WARN(get_logger(), "[COMPUTE] OpenMP unavailable; using serial visual jobs");
