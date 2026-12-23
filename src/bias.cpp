@@ -160,7 +160,10 @@ V Estimator::visualBiasGain(const Estimate &state,const D &delta) const {
 }
 bool Estimator::visualUpdate(Estimate &s,const M &H,const D &r,double sigma,double *nis) {
   if(!H.rows()) return false;
-  if(!cfg.gyro_bias_guard) { s.update(H,r,sigma,cfg.visual_gyro_bias_gain); return true; }
+  if(!cfg.gyro_bias_guard) {
+    s.update(H,r,sigma,cfg.visual_gyro_bias_gain,cfg.gauge_reset_landmarks);
+    return true;
+  }
   const M C=s.P*H.transpose();
   M S=H*C;S.diagonal().array()+=sigma*sigma;
   Eigen::LDLT<M> solve(S);

@@ -41,9 +41,10 @@ struct Config {
   bool gauge_projection = true;
   bool gauge_reset = true;
   // P24-D: landmark H has an exact gauge nullspace (measured |H*N| ~1e-11).
-  // Applying the covariance-only gauge reset to every landmark update corrupted
-  // yaw on the real bag; keep the reset for multi-clone structureless updates.
-  bool gauge_reset_landmarks = false;
+  // Keep the historical true default for P2.2/P2.3 synthetic compatibility;
+  // the P2.3 real configuration explicitly disables this covariance-only reset
+  // (it corrupted yaw on the real bag), while MSCKF reset stays enabled.
+  bool gauge_reset_landmarks = true;
   bool gauge_reset_msckf = true;
   double visual_gyro_bias_gain = 1.;
   // P2.3: opt-in stereo relative-rotation verification,
@@ -139,8 +140,10 @@ struct Estimate {
   void limitGyroBiasGain(M &KT, const M &S, double gain, M *posterior) const {
     limitGyroBiasGain(KT,S,V::Constant(gain),posterior);
   }
-  void update(const M &, const D &, double sigma, double gyro_bias_gain = 1.);
-  void update(const M &, const D &, double sigma, const V &gyro_bias_gain);
+  void update(const M &, const D &, double sigma, double gyro_bias_gain = 1.,
+              bool apply_gauge_reset = true);
+  void update(const M &, const D &, double sigma, const V &gyro_bias_gain,
+              bool apply_gauge_reset = true);
   bool zeroAngularRate(double sigma, double *nis = nullptr);
   int updateImu(const V &gyro, const V &accel, const Config &,
                 double *nis = nullptr);

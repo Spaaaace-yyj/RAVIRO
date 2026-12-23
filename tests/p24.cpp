@@ -168,13 +168,32 @@ void testZeroRateAblation() {
     }
   }
 }
+void testUnguardedVisualGaugeResetFlag() {
+  Config c;
+  c.gauge_consistency = true;
+  c.gauge_reset = true;
+  c.gyro_bias_guard = false;
+  Estimator enabled(c), disabled(c);
+  disabled.cfg.gauge_reset_landmarks = false;
+  M H = M::Zero(1, 24);
+  H(0, 0) = 1.0;
+  D r(1);
+  r[0] = 1.0;
+  check(enabled.visualUpdate(enabled.prior, H, r, 0.01),
+        "unguarded visual update succeeds");
+  check(disabled.visualUpdate(disabled.prior, H, r, 0.01),
+        "unguarded visual update with landmark reset off succeeds");
+  check((enabled.prior.P - disabled.prior.P).norm() > 1e-8,
+        "gauge_reset_landmarks gates covariance reset in the unguarded path");
+}
 } // namespace
 int main() {
   Config defaults;
-  check(!defaults.gauge_reset_landmarks && defaults.gauge_reset_msckf,
-        "P24-D defaults: landmark gauge reset off, MSCKF gauge reset on");
+  check(defaults.gauge_reset_landmarks && defaults.gauge_reset_msckf,
+        "P24-D: historical defaults preserved; P23 YAML opts landmark reset out");
   testLedgerQueue();
   testEventsDoNotChangeEstimate();
   testZeroRateAblation();
+  testUnguardedVisualGaugeResetFlag();
   std::cout << "P24 diagnostic ledger, bounded queue, SO(3) snapshots, zero-rate ablation passed\n";
 }

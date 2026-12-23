@@ -237,10 +237,12 @@ void Estimate::limitGyroBiasGain(M &KT, const M &S, const V &gain, M *posterior)
     }
   }
 }
-void Estimate::update(const M &H, const D &innovation, double sigma, double gyro_bias_gain) {
-  update(H,innovation,sigma,V::Constant(gyro_bias_gain));
+void Estimate::update(const M &H, const D &innovation, double sigma, double gyro_bias_gain,
+                      bool apply_gauge_reset) {
+  update(H,innovation,sigma,V::Constant(gyro_bias_gain),apply_gauge_reset);
 }
-void Estimate::update(const M &H, const D &innovation, double sigma, const V &gyro_bias_gain) {
+void Estimate::update(const M &H, const D &innovation, double sigma, const V &gyro_bias_gain,
+                      bool apply_gauge_reset) {
   if (!H.rows())
     return;
   M C = P * H.transpose(), S = H * C;
@@ -257,7 +259,7 @@ void Estimate::update(const M &H, const D &innovation, double sigma, const V &gy
   // P(K')=P(K)+(K'-K)S(K'-K)^T, exact Joseph-form covariance.
   limitGyroBiasGain(KT,S,gyro_bias_gain,&P);
   P = ((P + P.transpose()) * .5).eval();
-  correct(dx);
+  correct(dx, true, apply_gauge_reset);
 }
 // A verified stationary interval provides the independent physical
 // constraint true angular rate=0; the raw gyro sample was already used
