@@ -381,6 +381,15 @@ P2.1 实测同一输入包健康 IMU 模式的第二次回归航向误差仍约 
   这是实验性的 observability-constrained reset，而非实现了完整 FEJ，
   也不是绝对 yaw 观测或回环。视觉的第一轮迭代仅更新名义状态，
   不再进行随后会丢弃的协方差重置；最终轮才执行协方差更新。
+  **P24-D 实测修正**：成熟路标的 `H*N` 实测约 `1e-11`，无需对每次
+  路标更新再做协方差 gauge reset；在真实包上对 5 万次 observe/promote
+  逐次执行该协方差修正会累积约 7.5° yaw 误差（D0 19.52°→Final 中位 11.57°）。
+  因此 P2.3 实机配置显式设置 `vision.gauge_reset_landmarks=false`，仅对
+  结构无关的 MSCKF 最终重线性化保留 reset（`vision.gauge_reset_msckf=true`
+  与 Jacobian projection 不变）。代码默认保留 `true` 以兼容 P2.2/P2.3
+  既有合成回归；`vision.gauge_reset_landmarks=true` 可恢复逐路标协方差
+  重置。详见
+  [P24-D 审查报告](docs/reviews/2026-12-23_e17d728.md)。
 - `vision.gyro_bias_gain`：只对视觉 MSCKF 和路标更新的陀螺零偏
   增益进行部分更新。不把减小的增益错误地当作完整后验，使用
   精确 Joseph 等价式 P(K')=P(K)+(K'-K)S(K'-K)^T。
