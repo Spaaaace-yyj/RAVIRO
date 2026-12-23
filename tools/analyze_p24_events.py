@@ -188,6 +188,7 @@ def summarize(events, bag=None, windows=DEFAULT_WINDOWS):
             'h_rows': finite_stats([e['h_rows'] for e in es]),
             'innovation': finite_stats([e['innovation'] for e in es]),
             'nis': finite_stats([e['nis'] for e in es]),
+            'gauge_residual': finite_stats([e['gauge_residual'] for e in es]),
             'p_trace': {},
             'world_rotvec_sum_deg': np.degrees(world.sum(axis=0)).tolist(),
             'body_rotvec_sum_deg': np.degrees(body.sum(axis=0)).tolist(),
