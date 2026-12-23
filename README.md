@@ -8,6 +8,18 @@ Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C
 - [测试条件、实测误差和限制](TESTS.md)
 - [仿真接口与传感器布局](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/blob/b1201b22187ac33f42a978eaba3714e63b17e3ca/src/drone_sim/docs/SENSOR_RIG.md)
 
+## 当前开发状态（2026-12-23）
+
+**P2.3 是冻结实验基线，不是合格飞控定位版本。** 最新同包实测：其 Z 轴陀螺零偏下限由 P2.2 -0.01365 改善至 -0.00144 rad/s；将日志在线零偏代回原始 IMU 独立积分，第二圈 yaw 闭合差由 20.18° 降到 1.87°，但完整里程计第二圈 yaw 仍为 20.04°、三维闭合仍1.661m，视觉姿态修正通道需进一步审计。实际视觉约15.21Hz、双目跳过38.64%，未达到 A7Z 性能指标。
+
+- 保留算法原分支 [p23-rotation-bias-guard](https://github.com/Spaaaace-yyj/RAVIRO/tree/p23-rotation-bias-guard) / `b677414ef8d332b47f55cd27ce57b0544bcf63d5`，本交接分支仅文档和只读统计。
+- DeepSeek/任何接手 agent 首先阅读 [协作规则](AGENTS.md)、[完整交接文档](docs/DEVELOPMENT_HANDOFF.md) 与 [审查模板](docs/REVIEW_TEMPLATE.md)，从交接分支建立各自候选分支；不直接覆盖算法基线。
+- P24 优先逐来源姿态更新诊断和同包消融，后续再修估计器/实时性。不默认启用额外单目和 ToF。
+- [实物同包基线、评估方法及历史测试](TESTS.md)；详细同包 JSON 由用户私下保管，不提交仓库；[无需 ROS 的统计脚本](tools/compare_output_bags.py)。
+- 公平 VINS 对照使用 [新标定分支](https://github.com/Spaaaace-yyj/RM_flying_robot_control/tree/vins-raviro-calibration)，旧 VINS 结果仅作历史参考。
+
+默认实测配置仍用 `config/rm_flying_robot_p23.yaml`（静止启动、双目+IMU、拆桨/离线回放）。不再附加旧 `vision.gyro_bias_gain:=0.25`。
+
 ## 编译与运行
 
 Ubuntu 22.04，ROS 2 Humble。在已有的无人机仿真工作区根目录执行。仿真仓库应包含双目、单目和 ToF 改造，首次构建仿真请先按其 README 安装 MuJoCo 等依赖。
