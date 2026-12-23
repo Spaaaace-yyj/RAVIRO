@@ -158,21 +158,23 @@ V Estimator::visualBiasGain(const Estimate &state,const D &delta) const {
     return V::Zero();
   return gyro_guard.gain(state.x.bg,delta.segment<3>(15),cfg);
 }
-void Estimator::visualUpdate(Estimate &s,const M &H,const D &r,double sigma) {
-  if(!cfg.gyro_bias_guard) { s.update(H,r,sigma,cfg.visual_gyro_bias_gain); return; }
-  if(!H.rows())return;
+bool Estimator::visualUpdate(Estimate &s,const M &H,const D &r,double sigma,double *nis) {
+  if(!H.rows()) return false;
+  if(!cfg.gyro_bias_guard) { s.update(H,r,sigma,cfg.visual_gyro_bias_gain); return true; }
   const M C=s.P*H.transpose();
   M S=H*C;S.diagonal().array()+=sigma*sigma;
   Eigen::LDLT<M> solve(S);
-  if(!solve.isPositive())return;
+  if(!solve.isPositive())return false;
+  if(nis) *nis=r.dot(solve.solve(r));
   M KT=solve.solve(C.transpose());
   D dx=KT.transpose()*r;
   const V gain=visualBiasGain(s,dx);
   s.limitGyroBiasDelta(dx,gain);
-  if(!dx.allFinite())return;
+  if(!dx.allFinite())return false;
   s.P.noalias()-=C*KT;
   s.limitGyroBiasGain(KT,S,gain,&s.P);
   s.P=((s.P+s.P.transpose())*.5).eval();
   s.correct(dx);
+  return true;
 }
 } // namespace raviro

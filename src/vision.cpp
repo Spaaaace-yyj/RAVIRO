@@ -147,6 +147,11 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   if (tracks.empty())
     return;
   Estimate base = s;
+  const State before_fuse = base.x;
+  bool diag_applied = false;
+  int diag_rows = 0;
+  double diag_nis = std::numeric_limits<double>::quiet_NaN();
+  double diag_innovation = std::numeric_limits<double>::quiet_NaN();
   int n = s.P.rows();
   // Only plane+clone columns are directly measured by structureless tracks.
   // Keep the iterated pass in the ORIGINAL prior error coordinates and
@@ -299,6 +304,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     // The provisional iterate needs only a residual solve; do the
     // full gain/covariance solve once, on the accepted final pass.
     delta = C*solve.solve(y.head(l));
+    const double final_nis=y.head(l).dot(solve.solve(y.head(l)));
     const V bias_gain=visualBiasGain(base,delta);
     base.limitGyroBiasDelta(delta,bias_gain);
     if (!delta.allFinite() || delta.head<3>().norm() > .55 ||
@@ -310,6 +316,10 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     }
     s = base;
     if (pass) {
+      diag_applied = true;
+      diag_rows = l;
+      diag_nis = final_nis;
+      diag_innovation = y.head(l).norm();
       M KT = solve.solve(C.transpose());
       s.P.noalias() -= C * KT;
       base.limitGyroBiasGain(KT,S,bias_gain,&s.P);
@@ -340,5 +350,8 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     // covariance is not used by factor(); keep the original prior.
     s.correct(delta,pass!=0);
   }
+  if (cfg.diagnostic_ledger && diag_applied && &s == &prior)
+    recordDiagnostic(EventKind::kMsckfFinal, before_fuse, s, 0., diag_nis,
+                     diag_innovation, uint32_t(diag_rows));
 }
 } // namespace raviro

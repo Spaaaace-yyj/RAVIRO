@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <iomanip>
@@ -60,6 +61,10 @@ class Node : public rclcpp::Node {
     return poseFromMatrix(startupParam(name, std::vector<double>{}), name);
   }
   Estimator filter;
+  std::ofstream ledger_file;
+  std::vector<DiagnosticEvent> ledger_events;
+  bool ledger_open = false;
+  uint64_t ledger_written = 0;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subs;
   rclcpp::Publisher<Odom>::SharedPtr odom, fast_odom;
   rclcpp::Publisher<Status>::SharedPtr fast_status;
@@ -378,6 +383,7 @@ class Node : public rclcpp::Node {
       "stereo_left_optical_frame", "stereo_right_optical_frame",
       "mono_optical_frame", "tof_optical_frame"};
   void reset() {
+    drainDiagnostics();
     filter = Estimator(cfg);
     {
       std::lock_guard<std::mutex> guard(prediction_mutex);
@@ -549,6 +555,7 @@ class Node : public rclcpp::Node {
 
   void process(int64_t stamp, const Batch &batch) {
     double time = stamp * 1e-9;
+    filter.setDiagnosticContext(stamp, uint32_t(resets));
     if (batch.imu) {
       auto &g = batch.imu->angular_velocity;
       auto &a = batch.imu->linear_acceleration;
@@ -612,6 +619,7 @@ class Node : public rclcpp::Node {
       visual_ms = elapsed(began) * 1000;
     }
     transitions();
+    drainDiagnostics();
     if (published < 0 || stamp - published >= 10000000 || any) {
       if (fast_enabled && (any || last_anchor < 0 || stamp-last_anchor >= 50000000LL))
         offerAnchor(stamp);
@@ -650,6 +658,23 @@ class Node : public rclcpp::Node {
       }
     }
     return false;
+  }
+  void drainDiagnostics() {
+    if (!ledger_open)
+      return;
+    filter.diagnostics.drain(ledger_events);
+    if (ledger_events.empty())
+      return;
+    ledger_file.write(reinterpret_cast<const char *>(ledger_events.data()),
+                      std::streamsize(ledger_events.size() * sizeof(DiagnosticEvent)));
+    if (!ledger_file) {
+      RCLCPP_ERROR(get_logger(), "Diagnostic ledger write failed; disabling ledger");
+      ledger_open = false;
+      ledger_file.close();
+      filter.diagnostics.clear();
+      return;
+    }
+    ledger_written += ledger_events.size();
   }
   void drain() {
     if (!mounts.count(imu_frame))
@@ -787,6 +812,9 @@ class Node : public rclcpp::Node {
         << " age_right=" << f.t - s.camera_time[1]
         << " age_mono=" << f.t - s.camera_time[2] << " age_imu=" << f.t - s.imu
         << " age_visual=" << f.t - s.visual << " age_tof=" << f.t - s.tof;
+    if (ledger_open)
+      out << " ledger_written=" << ledger_written
+          << " ledger_dropped=" << filter.diagnostics.dropped();
     Status st;
     st.data = out.str();
     status->publish(st);
@@ -946,6 +974,7 @@ public:
     cfg.visual_gyro_bias_gain = startupParam("vision.gyro_bias_gain", 1.);
     cfg.rotation_tracking = startupParam("vision.rotation_tracking", false);
     cfg.gyro_bias_guard = startupParam("imu.gyro_bias_guard", false);
+    cfg.zero_angular_rate_update = startupParam("imu.zero_angular_rate_update", true);
     cfg.gyro_bias_guard_band = startupParam("imu.gyro_bias_guard_band", .0005);
     cfg.gyro_bias_static_sigma = startupParam("imu.gyro_bias_static_sigma", .02);
     cfg.track_update_sec = startupParam("vision.track_update_sec", .12);
@@ -970,7 +999,32 @@ public:
     cfg.camera_enabled[1] = startupParam("enable.right", true);
     cfg.camera_enabled[2] = startupParam("enable.mono", true);
     cfg.tof_enabled = startupParam("enable.tof", true);
+    const std::string ledger_path =
+        startupParam("diagnostics.ledger_path", std::string(""));
+    const int ledger_capacity =
+        startupParam("diagnostics.ledger_capacity", 8192);
+    if (ledger_capacity < 64 || ledger_capacity > 1000000)
+      throw std::invalid_argument(
+          "diagnostics.ledger_capacity must be 64..1000000");
+    cfg.diagnostic_ledger = !ledger_path.empty();
+    cfg.diagnostic_capacity = size_t(ledger_capacity);
+    cfg.diagnostic_record_imu =
+        startupParam("diagnostics.record_imu", true);
     filter = Estimator(cfg);
+    if (cfg.diagnostic_ledger) {
+      ledger_file.open(ledger_path, std::ios::binary | std::ios::trunc);
+      if (!ledger_file)
+        throw std::runtime_error("cannot open diagnostic ledger: " + ledger_path);
+      const DiagnosticFileHeader header{
+          kDiagnosticMagic, kDiagnosticVersion, uint32_t(sizeof(DiagnosticEvent))};
+      ledger_file.write(reinterpret_cast<const char *>(&header), sizeof(header));
+      if (!ledger_file)
+        throw std::runtime_error("cannot write diagnostic ledger header: " + ledger_path);
+      ledger_open = true;
+      RCLCPP_INFO(get_logger(), "[DIAG] ledger %s capacity=%d record_imu=%d",
+                  ledger_path.c_str(), ledger_capacity,
+                  int(cfg.diagnostic_record_imu));
+    }
     predictor = FastPredictor(cfg);
     if (fast_enabled) {
       fast_odom = create_publisher<Odom>("/raviro/imu_propagate", 10);
@@ -1139,6 +1193,9 @@ public:
     }
     ingress_cv.notify_one();
     if (worker.joinable()) worker.join();
+    drainDiagnostics();
+    if (ledger_file.is_open())
+      ledger_file.close();
   }
 };
 } // namespace raviro

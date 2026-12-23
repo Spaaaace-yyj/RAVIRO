@@ -182,6 +182,7 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
 void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   if (!ready)
     return;
+  ++diag_frame_seq;
   auto usable = frames;
   for (int i = 0; i < 3; ++i)
     if (!cfg.camera_enabled[i])

@@ -109,10 +109,15 @@ bool Estimator::promote(const Track &tr) {
       return false;
     }
   }
+  const State before = prior.x;
   prior.augmentLandmark({tr.id, X, camera}, W, noise);
   M H = M::Zero(rows, prior.P.cols());
   H.leftCols(J.cols()) = Jp.bottomRows(rows);
-  visualUpdate(prior,H,rp.tail(rows),cfg.pixel_sigma);
+  double nis = std::numeric_limits<double>::quiet_NaN();
+  const bool applied = visualUpdate(prior,H,rp.tail(rows),cfg.pixel_sigma,&nis);
+  if (cfg.diagnostic_ledger && applied)
+    recordDiagnostic(EventKind::kLandmarkPromote, before, prior, 0., nis,
+                     rp.tail(rows).norm(), uint32_t(rows));
   stats.map_added++;
   return true;
 }
@@ -143,7 +148,12 @@ bool Estimator::observeLandmark(const Track &tr) {
     // 99% two-dimensional innovation gate, with an absolute gross match gate.
     if (!solver.isPositive() || r.norm() > 8 || r.dot(solver.solve(r)) > 9.21)
       continue;
-    visualUpdate(prior,H,r,sigma);
+    const State before = prior.x;
+    double nis = std::numeric_limits<double>::quiet_NaN();
+    const bool applied = visualUpdate(prior,H,r,sigma,&nis);
+    if (cfg.diagnostic_ledger && applied)
+      recordDiagnostic(EventKind::kLandmarkObserve, before, prior, 0., nis,
+                       r.norm(), 2);
     used++;
     stereo |= u.camera != prior.landmarks[id].camera;
   }

@@ -1,5 +1,6 @@
 #pragma once
 #include <Eigen/Dense>
+#include "diagnostics.hpp"
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -41,6 +42,11 @@ struct Config {
   // P2.3: opt-in stereo relative-rotation verification,
   // stationary angular-rate updates, and corroboration of visual bias gains.
   bool rotation_tracking = false, gyro_bias_guard = false;
+  // P24-D: optional offline event ledger and controlled zero-rate ablation.
+  bool diagnostic_ledger = false;
+  size_t diagnostic_capacity = 8192;
+  bool diagnostic_record_imu = true;
+  bool zero_angular_rate_update = true;
   double gyro_bias_guard_band = .0005; // rad/s: tolerated unsupported change
   double gyro_bias_static_sigma = .02; // rad/s: physical residual angular motion
 
@@ -125,8 +131,9 @@ struct Estimate {
   }
   void update(const M &, const D &, double sigma, double gyro_bias_gain = 1.);
   void update(const M &, const D &, double sigma, const V &gyro_bias_gain);
-  bool zeroAngularRate(double sigma);
-  int updateImu(const V &gyro, const V &accel, const Config &);
+  bool zeroAngularRate(double sigma, double *nis = nullptr);
+  int updateImu(const V &gyro, const V &accel, const Config &,
+                double *nis = nullptr);
   void clone(double);
   void pop();
   void erasePose(size_t);
@@ -194,8 +201,16 @@ struct Estimator {
   // Single frame-level trust decision for each visual update; covariance
   // uses exactly the same partial gain as the nominal correction.
   V visualBiasGain(const Estimate &,const D &) const;
-  void visualUpdate(Estimate &,const M &,const D &,double);
+  bool visualUpdate(Estimate &,const M &,const D &,double,
+                    double *nis = nullptr);
   GyroGuard gyro_guard;
+  DiagnosticLedger diagnostics;
+  void setDiagnosticContext(int64_t stamp_ns, uint32_t reset_id);
+  void recordDiagnostic(EventKind, const State &, const Estimate &,
+                        double dt = 0., double nis = std::numeric_limits<double>::quiet_NaN(),
+                        double innovation = std::numeric_limits<double>::quiet_NaN(),
+                        uint32_t h_rows = 0,
+                        uint32_t flags = kDiagnosticFlagAccepted);
 
   void range(double, const cv::Mat &);
   void images(double, const std::array<cv::Mat, 3> &);
@@ -208,6 +223,9 @@ private:
   double last_plane_init = -100;
   bool plane = false;
   double start = -1, last_init = -1;
+  int64_t diag_stamp_ns = 0;
+  uint32_t diag_reset_id = 0;
+  uint64_t diag_frame_seq = 0;
   void advance(double, bool before_imu = false);
   void decide();
   void fuse(Estimate &, const std::vector<Track> &, bool);

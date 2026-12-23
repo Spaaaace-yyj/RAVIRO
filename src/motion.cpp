@@ -260,15 +260,17 @@ void Estimate::update(const M &H, const D &innovation, double sigma, const V &gy
 // A verified stationary interval provides the independent physical
 // constraint true angular rate=0; the raw gyro sample was already used
 // to construct w. Observe w, NOT the same raw gyro again as independent data.
-bool Estimate::zeroAngularRate(double sigma) {
+bool Estimate::zeroAngularRate(double sigma, double *nis) {
   if ((input_mask & 7)!=7 || jump.size() || !x.w.allFinite()) return false;
   const M C=P.middleCols(12,3);
   R S=P.block<3,3>(12,12); S.diagonal().array()+=sigma*sigma;
   Eigen::LDLT<R> solver(S);
   if (!solver.isPositive()) return false;
   const V residual=-x.w;
+  const double score=residual.dot(solver.solve(residual));
+  if (nis) *nis=score;
   // A sudden actual movement immediately disables the zero-rate update.
-  if (residual.dot(solver.solve(residual))>11.35) return false;
+  if (score>11.35) return false;
   const M optimal=solver.solve(C.transpose());
   // A stationary-rate observation is local to the gyro calibration. Do
   // not retroactively rotate old clones / position using correlated
@@ -285,7 +287,8 @@ bool Estimate::zeroAngularRate(double sigma) {
   correct(dx);
   return true;
 }
-int Estimate::updateImu(const V &g, const V &a, const Config &cfg) {
+int Estimate::updateImu(const V &g, const V &a, const Config &cfg, double *nis) {
+  if (nis) *nis=std::numeric_limits<double>::quiet_NaN();
   // In the healthy group, replace the old rate with the current input
   // minus bias. This is a stochastic state transformation, not an EKF
   // measurement of the old rate. Preserve pose/bias/clone correlations and
@@ -364,6 +367,7 @@ int Estimate::updateImu(const V &g, const V &a, const Config &cfg) {
   S.diagonal().array() += 1.;
   Eigen::LDLT<M> solver(S);
   if (!solver.isPositive()) return 0;
+  if (nis) *nis=z.head(k).dot(solver.solve(z.head(k)));
   const M KT = solver.solve(C.transpose());
   const D dx = KT.transpose() * z.head(k);
   if (!dx.allFinite()) return 0;
@@ -437,7 +441,8 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
         cfg.track_update_sec >= .06 && cfg.track_update_sec <= .32 &&
-        cfg.max_factor_tracks >= 10 && cfg.max_factor_tracks <= 500))
+        cfg.max_factor_tracks >= 10 && cfg.max_factor_tracks <= 500 &&
+        cfg.diagnostic_capacity >= 64 && cfg.diagnostic_capacity <= 1000000))
     throw std::invalid_argument("invalid estimator configuration");
   if (std::none_of(cfg.camera_enabled.begin(), cfg.camera_enabled.end(),
                    [](bool enabled) { return enabled; }))
@@ -446,22 +451,28 @@ Estimator::Estimator(Config c) : cfg(c) {
     throw std::invalid_argument(
         "metric initialization requires stereo or a co-visible camera and ToF");
   prior.gauge_consistency = output.gauge_consistency = cfg.gauge_consistency;
+  diagnostics.configure(cfg.diagnostic_ledger,cfg.diagnostic_capacity,cfg.diagnostic_record_imu);
   if (!cfg.tof_enabled)
     stats.tof_result = "disabled";
 }
 void Estimator::advance(double stamp, bool before_imu) {
+  const State before = prior.x;
   if (t < 0)
     t = stamp;
   if (stamp < t || stamp - t > 1.)
     throw std::invalid_argument("unordered timestamp or >1s sensor gap");
-  double dt = stamp - t;
-  while (dt > 1e-10) {
-    double h = std::min(dt, .005);
+  const double dt = stamp - t;
+  double remaining = dt;
+  while (remaining > 1e-10) {
+    double h = std::min(remaining, .005);
     prior.propagate(h, cfg);
     if (!cfg.persistent_vision) output.propagate(h, cfg);
-    dt -= h;
+    remaining -= h;
   }
   t = stamp;
+  // Record the complete propagation step before any measurement update.
+  if (cfg.diagnostic_ledger && dt > 1e-10)
+    recordDiagnostic(EventKind::kPropagate, before, prior, dt);
   // The next IMU update synchronizes output anyway. Avoid copying the
   // complete clone/landmark covariance twice per sample in persistent mode.
   if (cfg.persistent_vision && before_imu && !prior.jump.size()) return;
@@ -469,6 +480,7 @@ void Estimator::advance(double stamp, bool before_imu) {
   decide();
 }
 void Estimator::imu(double time, const V &g, const V &a) {
+  const State init_before = prior.x;
   if (cfg.gyro_bias_guard) gyro_guard.push(time,g,a,cfg);
   if (!ready && cfg.gyro_bias_guard) {
     V bg,acc;
@@ -479,6 +491,7 @@ void Estimator::imu(double time, const V &g, const V &a) {
     gyro_guard.calibrated=true;
     stats.init_samples=int(gyro_guard.samples.size());
     output=prior; ready=true;t=time;
+    if (cfg.diagnostic_ledger) recordDiagnostic(EventKind::kInitialize, init_before, prior);
   }
   if (!ready) {
     if (!a.allFinite() || !g.allFinite() || g.norm() > .08 ||
@@ -507,6 +520,7 @@ void Estimator::imu(double time, const V &g, const V &a) {
     output = prior;
     ready = true;
     t = time;
+    if (cfg.diagnostic_ledger) recordDiagnostic(EventKind::kInitialize, init_before, prior);
   }
   advance(time, true);
   stats.mask = 0;
@@ -529,8 +543,14 @@ void Estimator::imu(double time, const V &g, const V &a) {
     if (cfg.persistent_vision && s == &output) break;
     if (cfg.jump && time > stats.event && time - stats.event <= .012)
       s->P.diagonal().segment<3>(9).array() += 400.;
-    const int mask = s->updateImu(g, a, cfg);
+    const State before_update = s->x;
+    double input_nis = std::numeric_limits<double>::quiet_NaN();
+    const int mask = s->updateImu(g, a, cfg, &input_nis);
     if (s == &prior) {
+      if (cfg.diagnostic_ledger)
+        recordDiagnostic(EventKind::kImuInput, before_update, prior, 0.,
+                         input_nis, std::numeric_limits<double>::quiet_NaN(), 0,
+                         mask ? kDiagnosticFlagAccepted : 0);
       stats.mask = mask;
       for (int i = 0; i < 6; ++i) {
         const double val = i < 3 ? g[i] : a[i-3];
@@ -540,11 +560,17 @@ void Estimator::imu(double time, const V &g, const V &a) {
         if (mask & (1 << i)) ++stats.used_axes;
       }
       if (mask) stats.imu = time;
-      if (cfg.gyro_bias_guard && mask==63 && !prior.jump.size() &&
+      if (cfg.gyro_bias_guard && cfg.zero_angular_rate_update &&
+          mask==63 && !prior.jump.size() &&
           gyro_guard.staticReady(time) && time-gyro_guard.last_update>=.019 &&
           g.norm()<.08 && std::abs(a.norm()-9.81)<.30) {
         gyro_guard.last_update=time;
-        if (prior.zeroAngularRate(cfg.gyro_bias_static_sigma)) {
+        const State before_zero = prior.x;
+        double zero_nis = std::numeric_limits<double>::quiet_NaN();
+        if (prior.zeroAngularRate(cfg.gyro_bias_static_sigma, &zero_nis)) {
+          if (cfg.diagnostic_ledger)
+            recordDiagnostic(EventKind::kZeroRate, before_zero, prior, 0.,
+                             zero_nis, std::numeric_limits<double>::quiet_NaN(), 3);
           // Anchor must be independent of the visual posterior; otherwise
           // repeated small visual corrections can walk the trust region.
           V mean,acc;
