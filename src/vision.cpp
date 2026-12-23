@@ -155,13 +155,10 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   double diag_gauge_residual = std::numeric_limits<double>::quiet_NaN();
   int n = s.P.rows();
   // Only plane+clone columns are directly measured by structureless tracks.
-  // Keep the iterated pass in the ORIGINAL prior error coordinates and
-  // enforce the same four-dimensional gauge there before compression.
+  // Each pass projects in the gauge coordinates of the state where factor()
+  // is evaluated, then maps the Jacobian into the prior error coordinates
+  // before compressing it with QR.
   int gauge_dim = s.firstLandmark()-21;
-  M N;
-  if (cfg.gauge_consistency || cfg.diagnostic_ledger) {
-    N = base.gaugeBasis(base.x.p).middleRows(21,gauge_dim);
-  }
   D delta = D::Zero(n);
   int rows = 0;
   for (auto &tr : tracks)
@@ -170,6 +167,12 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   D z(rows);
   std::vector<uchar> accepted(tracks.size(), 1);
   for (int pass = 0; pass < 2; pass++) {
+    // The gauge basis must belong to the state where factor() is evaluated.
+    // Pass 0 uses the prior; pass 1 uses the updated nominal iterate. Keep
+    // the prior origin so the four unobservable directions stay anchored.
+    M N;
+    if (cfg.gauge_consistency || cfg.diagnostic_ledger)
+      N = s.gaugeBasis(base.x.p).middleRows(21, gauge_dim);
     int k = 0, st = 0, mo = 0, rt = 0, current = 0, now_stereo = 0, planar = 0;
     std::array<int, 3> used{};
     double newest = -100., newest_metric = -100.;
@@ -180,10 +183,13 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     struct Result {
       M J;
       D r;
+      D z;
       bool stereo = false, on_plane = false, valid = false, geometry_failed = false;
     };
     std::vector<Result> results(tracks.size());
-    // Both iterated passes linearize at one immutable state snapshot.
+    // Both iterated passes use an immutable snapshot for their own
+    // per-track work; pass 1 relinearizes at the updated nominal iterate
+    // and maps its Jacobian back to the prior error coordinates.
     // Per-track work is independent; stack results in original order.
     parallelFor(int(tracks.size()), tracks.size() >= 16 ? cfg.vision_threads : 1,
                 [&](int index) {
@@ -219,21 +225,10 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           return;
         }
       }
-      if (pass) {
-        if (on_plane) {
-          M B0(3, 2), B1(3, 2);
-          B0.col(0) = base.n.unitOrthogonal();
-          B0.col(1) = base.n.cross(V(B0.col(0)));
-          B1.col(0) = s.n.unitOrthogonal();
-          B1.col(1) = s.n.cross(V(B1.col(0)));
-          V raw = base.n + B0 * delta.segment<2>(21);
-          J.middleCols(21, 2) =
-              (J.middleCols(21, 2) * B1.transpose() * B0 / raw.norm()).eval();
-        }
-        for (int j = s.firstPose(); j < s.firstLandmark(); j += 6)
-          J.middleCols(j, 3) =
-              (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
-      }
+      // Keep the unprojected current-state Jacobian for reconstructing the
+      // prior-coordinate residual in z. Gauge projection changes only the
+      // measurement Jacobian used for H/QR, not the residual model.
+      const M raw_current = J;
       if (pass && cfg.diagnostic_ledger) {
         const double residual =
             (J.middleCols(21,gauge_dim)*N).norm();
@@ -243,7 +238,8 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           diag_gauge_residual = std::max(diag_gauge_residual, residual);
       }
       if (pass && cfg.gauge_consistency && cfg.gauge_projection) {
-        // Minimum-norm adjustment on the measured subspace only.
+        // Minimum-norm adjustment on the measured subspace only, in the
+        // error coordinates of the state where factor() was evaluated.
         auto measured = J.middleCols(21,gauge_dim);
         // Do not invent a direct measurement of an unused plane, jump,
         // or clone just to satisfy the gauge constraint.
@@ -257,6 +253,29 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         const M plus = (support.transpose()*support).ldlt().solve(support.transpose());
         measured -= (measured*support*plus).eval();
       }
+      auto map_to_base = [&](M &Jm) {
+        if (on_plane) {
+          M B0(3, 2), B1(3, 2);
+          B0.col(0) = base.n.unitOrthogonal();
+          B0.col(1) = base.n.cross(V(B0.col(0)));
+          B1.col(0) = s.n.unitOrthogonal();
+          B1.col(1) = s.n.cross(V(B1.col(0)));
+          V raw = base.n + B0 * delta.segment<2>(21);
+          Jm.middleCols(21, 2) =
+              (Jm.middleCols(21, 2) * B1.transpose() * B0 / raw.norm()).eval();
+        }
+        for (int j = s.firstPose(); j < s.firstLandmark(); j += 6)
+          Jm.middleCols(j, 3) =
+              (Jm.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
+      };
+      if (pass) {
+        map_to_base(J);
+        M raw = raw_current;
+        map_to_base(raw);
+        result.z = r + raw * delta;
+      } else {
+        result.z = r;
+      }
       result.valid = true;
     });
     for (size_t index = 0; index < tracks.size(); ++index) {
@@ -269,7 +288,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       const auto &r = result.r;
       const bool stereo = result.stereo, on_plane = result.on_plane;
       H.middleRows(k, r.size()) = J;
-      z.segment(k, r.size()) = r + J * delta;
+      z.segment(k, r.size()) = result.z;
       k += r.size();
       if (stereo)
         st++;

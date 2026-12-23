@@ -232,6 +232,7 @@ struct Estimator {
   std::string health() const;
 
 private:
+  friend struct P24ETestAccess;
   std::array<Frontend, 3> front;
   V ga = V::Zero(), gw = V::Zero();
   int init = 0, bad_planes = 0, plane_init_frames = 0;
