@@ -332,7 +332,24 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     // The provisional iterate needs only a residual solve; do the
     // full gain/covariance solve once, on the accepted final pass.
     delta = C*solve.solve(y.head(l));
-    const double final_nis=y.head(l).dot(solve.solve(y.head(l)));
+    double final_nis=y.head(l).dot(solve.solve(y.head(l)));
+    // Robust covariance scaling of the combined structureless batch: a
+    // high-NIS final update inflates its own noise instead of hard-locking
+    // the state or silently dropping an accepted observation.
+    if (cfg.msckf_final_robust && l > 0 &&
+        final_nis > cfg.msckf_final_nis_ratio * double(l)) {
+      const double factor = final_nis /
+          (cfg.msckf_final_nis_ratio * double(l));
+      M robust = S * factor;
+      solve.compute(robust);
+      if (!solve.isPositive()) {
+        stats.visual_result = "non-positive robust innovation covariance";
+        s = base;
+        return;
+      }
+      delta = C * solve.solve(y.head(l));
+      final_nis = y.head(l).dot(solve.solve(y.head(l)));
+    }
     const V bias_gain=visualBiasGain(base,delta);
     base.limitGyroBiasDelta(delta,bias_gain);
     if (!delta.allFinite() || delta.head<3>().norm() > .55 ||

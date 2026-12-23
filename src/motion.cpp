@@ -437,6 +437,7 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.angular > 0 && cfg.pixel_sigma > 0 &&
         cfg.gyro_sigma > 0 && cfg.accel_sigma > 0 &&
         cfg.visual_gyro_bias_gain >= 0. && cfg.visual_gyro_bias_gain <= 1. &&
+        cfg.msckf_final_nis_ratio > 0. && cfg.msckf_final_nis_ratio <= 5. &&
         cfg.gyro_bias_guard_band > 0. && cfg.gyro_bias_guard_band <= .01 &&
         cfg.gyro_bias_static_sigma > 0. &&
         (!cfg.gyro_bias_guard || (cfg.hybrid_imu && cfg.persistent_vision &&

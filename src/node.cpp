@@ -968,6 +968,9 @@ public:
     cfg.jerk = declare_parameter("jerk", cfg.jerk);
     cfg.angular = declare_parameter("angular", cfg.angular);
     cfg.pixel_sigma = declare_parameter("pixel_sigma", cfg.pixel_sigma);
+    cfg.msckf_final_robust = startupParam("vision.msckf_final_robust", false);
+    cfg.msckf_final_nis_ratio =
+        startupParam("vision.msckf_final_nis_ratio", 1.0);
     cfg.persistent_vision = startupParam("vision.persistent_updates", false);
     cfg.visual_innovation_gate = startupParam("vision.innovation_gate", false);
     cfg.gauge_consistency = startupParam("vision.gauge_consistency", false);

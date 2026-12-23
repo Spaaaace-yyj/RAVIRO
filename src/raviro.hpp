@@ -35,6 +35,10 @@ struct Config {
   // active tracks against the persistent prior at every image.
   bool persistent_vision = false;
   bool visual_innovation_gate = false;
+  // Optional final MCSKF robust covariance scaling for high-NIS batches.
+  // Off by default: P24-F keeps its exact known-yaw/high-NIS semantics.
+  bool msckf_final_robust = false;
+  double msckf_final_nis_ratio = 1.0;
   // P2.2: preserve the translation/world-yaw gauge in visual relinearization
   // and covariance reset; conservative partial update of gyro bias.
   bool gauge_consistency = false;
