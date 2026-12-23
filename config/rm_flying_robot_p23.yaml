@@ -129,11 +129,11 @@ raviro:
       init_duration: 1.0        # 统计窗口初始化，不以单个噪声样本重置
       gyro_bias_guard: true     # 静止校准 + 独立相对旋转证据约束动态零偏
       gyro_bias_guard_band: 0.0005  # rad/s，无独立证据时的保守容许区间
-      gyro_bias_static_sigma: 0.02  # rad/s，静止角速度约束的残差噪声
+      gyro_bias_static_sigma: 0.1  # rad/s，静止角速度约束的残差噪声
     vision:
       persistent_updates: true  # 实验：不反复拟合活动轨迹
       innovation_gate: true
-      rotation_tracking: true   # 旋转预测 LK + 双目 PnP 几何验证
+      rotation_tracking: true   # 双目 PnP 旋转一致性检查（保留 P2.2 LK）
       gauge_consistency: true   # 约束迭代 Jacobian 与误差重置的全局平移/航向不可观方向
       gyro_bias_gain: 1.0      # 默认完整更新；0.25 为可选消融，0=仅诊断
       track_update_sec: 0.12

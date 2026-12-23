@@ -269,10 +269,18 @@ bool Estimate::zeroAngularRate(double sigma) {
   const V residual=-x.w;
   // A sudden actual movement immediately disables the zero-rate update.
   if (residual.dot(solver.solve(residual))>11.35) return false;
-  const M KT=solver.solve(C.transpose());
+  const M optimal=solver.solve(C.transpose());
+  // A stationary-rate observation is local to the gyro calibration. Do
+  // not retroactively rotate old clones / position using correlated
+  // visual covariances. Keep that uncertainty through the exact partial
+  // gain Joseph excess, not by pretending a full Kalman gain was used.
+  M KT=M::Zero(optimal.rows(),optimal.cols());
+  KT.middleCols(12,6)=optimal.middleCols(12,6);
   const D dx=KT.transpose()*residual;
   if (!dx.allFinite()) return false;
-  P.noalias()-=C*KT;
+  P.noalias()-=C*optimal;
+  const M excess=KT-optimal;
+  P.noalias()+=excess.transpose()*S*excess;
   P=((P+P.transpose())*.5).eval();
   correct(dx);
   return true;
@@ -537,7 +545,11 @@ void Estimator::imu(double time, const V &g, const V &a) {
           g.norm()<.08 && std::abs(a.norm()-9.81)<.30) {
         gyro_guard.last_update=time;
         if (prior.zeroAngularRate(cfg.gyro_bias_static_sigma)) {
-          gyro_guard.anchor=prior.x.bg;
+          // Anchor must be independent of the visual posterior; otherwise
+          // repeated small visual corrections can walk the trust region.
+          V mean,acc;
+          if(gyro_guard.stationary(time,.7,mean,acc))
+            gyro_guard.anchor+=.02*(mean-gyro_guard.anchor);
           ++gyro_guard.static_updates;
         }
       }

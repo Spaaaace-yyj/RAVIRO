@@ -37,7 +37,7 @@ static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
   return ok;
 }
 // Independent metric PnP from PREVIOUS stereo depths and current left
-// pixels. Used for diagnostics and outlier rejection only; no duplicate
+// pixels. Used for diagnostics and bias corroboration only; no duplicate
 // pose observation in the filter. Camera calibration is rectified here.
 static void stereoRotation(const Camera &c,const Camera &right,
     const std::vector<Track> &tracks,const Points &p,const Points &q,
@@ -88,9 +88,9 @@ static void stereoRotation(const Camera &c,const Camera &right,
           e.reprojection<1.5 && Eigen::AngleAxisd(e.delta).angle()<.7 &&
           e.translation<1.;
   if(e.valid) for(size_t j=0;j<ids.size();++j) {
-    // Previous depth uncertainty grows as disparity shrinks. Reject only
-    // strong incompatibility, not every RANSAC non-inlier.
-    if(cv::norm(image[j]-projected[j])>4.) {ok[ids[j]]=0;++e.rejected;}
+    // Count geometric outliers for monitoring, but do not destructively
+    // prune the MSCKF tracks using a noisy previous-frame depth estimate.
+    if(cv::norm(image[j]-projected[j])>4.) ++e.rejected;
   }
 }
 void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
@@ -278,15 +278,10 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   std::array<std::vector<Track>, 3> finished;
   auto track = [&](int i) {
     if (!usable[i].empty()) {
-      R prediction;const R *seed=nullptr;
-      if(cfg.rotation_tracking && (prior.input_mask&7)==7) {
-        auto old=std::find_if(prior.poses.begin(),prior.poses.end(),
-                              [&](const Clone &p){return p.t==front[i].stamp;});
-        if(old!=prior.poses.end()) {
-          prediction=cam[i].rot.transpose()*prior.x.rot.transpose()*old->rot*cam[i].rot;
-          seed=&prediction;
-        }
-      }
+      // The rotation-seeded shallow LK prototype degraded heading in
+      // the time-varying bias replay. Keep the proven P2.2 temporal
+      // tracking path by default; geometry is independently monitored.
+      const R *seed=nullptr;
       front[i].track(time, i, pyramids[i], i == 0 ? pyramids[1] : empty_pyramid,
                      cfg.features, finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
                      cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed);

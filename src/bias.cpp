@@ -139,9 +139,9 @@ V GyroGuard::gain(const V &bias,const V &delta,const Config &c) const {
     if(confirmed && uncertainty[j]<.006) {
       const double diff=candidate[j]-anchor[j];
       if(diff>2.5*uncertainty[j])
-        hi=std::max(hi,candidate[j]+uncertainty[j]);
+        hi=std::max(hi,std::min(anchor[j]+.002,candidate[j]+uncertainty[j]));
       if(diff< -2.5*uncertainty[j])
-        lo=std::min(lo,candidate[j]-uncertainty[j]);
+        lo=std::min(lo,std::max(anchor[j]-.002,candidate[j]-uncertainty[j]));
     }
     double d=delta[j];
     if(d>0.) gain[j]=std::min(gain[j],std::max(0.,hi-bias[j])/d);
@@ -153,7 +153,8 @@ V Estimator::visualBiasGain(const Estimate &state,const D &delta) const {
   if(!cfg.gyro_bias_guard) return V::Constant(cfg.visual_gyro_bias_gain);
   // Impacts/invalid gyro: do not learn long-term calibration from a rail
   // or poorly constrained transient, while pose/rate updates remain active.
-  if((state.input_mask&7)!=7 || state.jump.size() || t-stats.event<.15)
+  if((state.input_mask&7)!=7 || state.jump.size() || t-stats.event<.15 ||
+     gyro_guard.staticReady(t))
     return V::Zero();
   return gyro_guard.gain(state.x.bg,delta.segment<3>(15),cfg);
 }

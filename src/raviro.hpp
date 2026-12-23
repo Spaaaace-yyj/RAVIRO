@@ -38,7 +38,7 @@ struct Config {
   // and covariance reset; conservative partial update of gyro bias.
   bool gauge_consistency = false;
   double visual_gyro_bias_gain = 1.;
-  // P2.3: opt-in rotation-seeded flow, stereo geometric verification,
+  // P2.3: opt-in stereo relative-rotation verification,
   // stationary angular-rate updates, and corroboration of visual bias gains.
   bool rotation_tracking = false, gyro_bias_guard = false;
   double gyro_bias_guard_band = .0005; // rad/s: tolerated unsupported change

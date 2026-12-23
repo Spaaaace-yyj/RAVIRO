@@ -724,7 +724,7 @@ class Node : public rclcpp::Node {
         << " pnp_valid=" << s.rotation.valid
         << " pnp_matches=" << s.rotation.candidates
         << " pnp_inliers=" << s.rotation.inliers
-        << " pnp_rejected=" << s.rotation.rejected
+        << " pnp_outliers=" << s.rotation.rejected
         << " pnp_reproj=" << s.rotation.reprojection
         << " temporal_flow_px=" << s.rotation.flow
         << " rotation_dt=" << s.rotation.to-s.rotation.from

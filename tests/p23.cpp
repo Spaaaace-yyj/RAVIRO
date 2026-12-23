@@ -68,7 +68,12 @@ void guard_test() {
   Estimate z;
   for(int i=0;i<400;++i) {
     z.propagate(.005,c);z.updateImu(b,V(0,0,9.81),c);
-    if(i%4==0)z.zeroAngularRate(.02);
+    if(i%4==0) {
+      const Pose before=z.x;
+      z.zeroAngularRate(.02);
+      check((before.rot-z.x.rot).norm()<1e-12&&(before.p-z.x.p).norm()<1e-12,
+            "zero-rate calibration does not revise pose");
+    }
   }
   check((z.x.bg-b).norm()<b.norm(),"stationary bias learns");
   psd(z);
@@ -122,6 +127,7 @@ Result replay(bool p23) {
   c.camera_enabled[2]=false;c.tof_enabled=false;c.features=90;c.window=10;
   c.landmarks_per_camera=18;c.gauge_consistency=true;c.visual_gyro_bias_gain=1.;
   c.rotation_tracking=c.gyro_bias_guard=p23;c.init_duration=p23?1.:.15;
+  c.gyro_bias_static_sigma=.1;
   Estimator e(c);
   R camR;camR<<0,0,1,-1,0,0,0,-1,0;
   for(int i=0;i<2;++i) {
@@ -170,7 +176,7 @@ Result replay(bool p23) {
            <<" pnp="<<res.pnp<<" zero_rate_updates="<<res.statics<<" imu_total_ms="<<res.imu_ms<<std::endl;
   check(e.scale&&res.fused>200&&res.lost==0&&res.rmse<.5&&res.max_yaw<12.,
         "forward-room tracking and bounded yaw");
-  if(p23)check(res.pnp>100&&res.statics>0,"exercise rotation geometry and stationary update");
+  if(p23)check(res.pnp>100&&res.statics>0&&res.max_yaw<3.,"exercise rotation geometry and stationary update with bounded yaw");
   return res;
 }
 }
