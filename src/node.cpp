@@ -1009,6 +1009,11 @@ public:
     cfg.min_feature_distance = startupParam(
         "vision.min_feature_distance", cfg.min_feature_distance);
     cfg.raw_tracking = startupParam("vision.raw_tracking", false);
+    cfg.sparse_observe_sigma_scale =
+        startupParam("vision.sparse_observe_sigma_scale", 1.0);
+    cfg.sparse_observe_map_threshold =
+        startupParam("vision.sparse_observe_map_threshold", 0);
+    cfg.fusion_stride = startupParam("vision.fusion_stride", 1);
     cfg.msckf_final_robust = startupParam("vision.msckf_final_robust", false);
     cfg.msckf_final_nis_ratio =
         startupParam("vision.msckf_final_nis_ratio", 1.0);

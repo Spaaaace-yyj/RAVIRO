@@ -145,7 +145,12 @@ bool Estimator::observeLandmark(const Track &tr) {
     M H = M::Zero(2, prior.P.cols());
     H.block(0, prior.firstLandmark() - 6, 2, 6) = J;
     H.block(0, index, 2, 3) = G;
-    const double sigma = cfg.pixel_sigma;
+    const bool sparse_map =
+        cfg.sparse_observe_map_threshold > 0 &&
+        int(prior.landmarks.size()) < cfg.sparse_observe_map_threshold;
+    const double sigma =
+        cfg.pixel_sigma *
+        (sparse_map ? cfg.sparse_observe_sigma_scale : 1.0);
     Eigen::Matrix2d S = H * prior.P * H.transpose();
     S.diagonal().array() += sigma * sigma;
     Eigen::LDLT<Eigen::Matrix2d> solver(S);

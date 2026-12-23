@@ -238,6 +238,9 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   auto phase = Clock::now();
   auto elapsed_ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now()-phase).count(); };
   stats.tracking_ms = stats.map_ms = stats.factor_ms = 0;
+  ++fusion_frames;
+  const bool fuse_now = cfg.fusion_stride <= 1 ||
+                        ((fusion_frames - 1) % cfg.fusion_stride) == 0;
   auto mapUpdate = [&](const Track &tr, bool is_promotion) {
     auto begin = Clock::now();
     bool ok = is_promotion ? promote(tr) : observeLandmark(tr);
@@ -386,7 +389,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
     for (const auto &tr : f.tracks)
       for (auto it = tr.rbegin(); it != tr.rend() && it->t == time; ++it)
         stats.features[it->camera]++;
-    for (auto it = f.tracks.begin(); it != f.tracks.end();) {
+    if (fuse_now) for (auto it = f.tracks.begin(); it != f.tracks.end();) {
       const bool mapped = prior.landmarkIndex(it->id) >= 0;
       if (mapped) {
         // Current observation only: old samples were consumed at promotion or
@@ -452,7 +455,20 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
     }
   }
   stats.tracking_ms = std::max(0., elapsed_ms() - stats.map_ms);
+  if (!fuse_now) {
+    pending_done.insert(pending_done.end(),
+                        std::make_move_iterator(done.begin()),
+                        std::make_move_iterator(done.end()));
+    stats.factor_ms = elapsed_ms();
+    output = prior;
+    return;
+  }
   phase = Clock::now();
+  if (!pending_done.empty()) {
+    done.insert(done.end(), std::make_move_iterator(pending_done.begin()),
+                std::make_move_iterator(pending_done.end()));
+    pending_done.clear();
+  }
   done.erase(std::remove_if(done.begin(), done.end(),
                             [&](const Track &tr) {
                               return prior.landmarkIndex(tr.id) >= 0;

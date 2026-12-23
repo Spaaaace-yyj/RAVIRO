@@ -447,6 +447,11 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
         cfg.track_update_sec >= .06 && cfg.track_update_sec <= .32 &&
+        cfg.sparse_observe_sigma_scale >= 1. &&
+        cfg.sparse_observe_sigma_scale <= 5. &&
+        cfg.sparse_observe_map_threshold >= 0 &&
+        cfg.sparse_observe_map_threshold <= 20 &&
+        cfg.fusion_stride >= 1 && cfg.fusion_stride <= 4 &&
         cfg.max_factor_tracks >= 10 && cfg.max_factor_tracks <= 500 &&
         cfg.diagnostic_capacity >= 64 && cfg.diagnostic_capacity <= 1000000))
     throw std::invalid_argument("invalid estimator configuration");

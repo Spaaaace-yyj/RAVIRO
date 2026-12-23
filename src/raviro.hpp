@@ -45,6 +45,15 @@ struct Config {
   // default; requires YAML intrinsics and does not change factor semantics.
   bool raw_tracking = false;
   std::array<PixelMap, 3> raw_maps;
+  // Optional covariance inflation for landmark observations while the live
+  // map is sparse. Off by default; this is a diagnostic experiment, not a
+  // hard observation lock.
+  double sparse_observe_sigma_scale = 1.0;
+  int sparse_observe_map_threshold = 0;
+  // Track every image, but run landmark/MSCKF factors every Nth frame.
+  // Intended to match VINS's tracking-all / factor-subsampling split without
+  // discarding image history or features. Default 1 preserves P2 behavior.
+  int fusion_stride = 1;
   int vision_threads = 1; // independent tracking/factor jobs; 1 = serial
   bool jump = true;
   // Healthy IMU as kinematic input; clipped groups revert to the
@@ -263,6 +272,8 @@ private:
   std::array<Frontend, 3> front;
   V ga = V::Zero(), gw = V::Zero();
   int init = 0, bad_planes = 0, plane_init_frames = 0;
+  int fusion_frames = 0;
+  std::vector<Track> pending_done;
   double last_plane_init = -100;
   bool plane = false;
   double start = -1, last_init = -1;
