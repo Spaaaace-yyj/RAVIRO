@@ -214,7 +214,9 @@ struct Estimator {
                         double dt = 0., double nis = std::numeric_limits<double>::quiet_NaN(),
                         double innovation = std::numeric_limits<double>::quiet_NaN(),
                         uint32_t h_rows = 0,
-                        uint32_t flags = kDiagnosticFlagAccepted);
+                        uint32_t flags = kDiagnosticFlagAccepted,
+                        double gauge_residual =
+                            std::numeric_limits<double>::quiet_NaN());
 
   void range(double, const cv::Mat &);
   void images(double, const std::array<cv::Mat, 3> &);

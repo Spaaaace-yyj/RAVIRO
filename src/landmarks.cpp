@@ -113,11 +113,15 @@ bool Estimator::promote(const Track &tr) {
   prior.augmentLandmark({tr.id, X, camera}, W, noise);
   M H = M::Zero(rows, prior.P.cols());
   H.leftCols(J.cols()) = Jp.bottomRows(rows);
+  double gauge_residual = std::numeric_limits<double>::quiet_NaN();
+  if (cfg.diagnostic_ledger)
+    gauge_residual = (H*prior.gaugeBasis(prior.x.p)).norm();
   double nis = std::numeric_limits<double>::quiet_NaN();
   const bool applied = visualUpdate(prior,H,rp.tail(rows),cfg.pixel_sigma,&nis);
   if (cfg.diagnostic_ledger && applied)
     recordDiagnostic(EventKind::kLandmarkPromote, before, prior, 0., nis,
-                     rp.tail(rows).norm(), uint32_t(rows));
+                     rp.tail(rows).norm(), uint32_t(rows),
+                     kDiagnosticFlagAccepted, gauge_residual);
   stats.map_added++;
   return true;
 }
@@ -149,11 +153,14 @@ bool Estimator::observeLandmark(const Track &tr) {
     if (!solver.isPositive() || r.norm() > 8 || r.dot(solver.solve(r)) > 9.21)
       continue;
     const State before = prior.x;
+    double gauge_residual = std::numeric_limits<double>::quiet_NaN();
+    if (cfg.diagnostic_ledger)
+      gauge_residual = (H*prior.gaugeBasis(prior.x.p)).norm();
     double nis = std::numeric_limits<double>::quiet_NaN();
     const bool applied = visualUpdate(prior,H,r,sigma,&nis);
     if (cfg.diagnostic_ledger && applied)
       recordDiagnostic(EventKind::kLandmarkObserve, before, prior, 0., nis,
-                       r.norm(), 2);
+                       r.norm(), 2, kDiagnosticFlagAccepted, gauge_residual);
     used++;
     stereo |= u.camera != prior.landmarks[id].camera;
   }

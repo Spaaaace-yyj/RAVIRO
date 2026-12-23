@@ -33,7 +33,7 @@ void Estimator::setDiagnosticContext(int64_t stamp_ns, uint32_t reset_id) {
 void Estimator::recordDiagnostic(EventKind kind, const State &before,
                                  const Estimate &after, double dt, double nis,
                                  double innovation, uint32_t h_rows,
-                                 uint32_t flags) {
+                                 uint32_t flags, double gauge_residual) {
   if (!diagnostics.enabled())
     return;
   if ((kind == EventKind::kPropagate || kind == EventKind::kImuInput) &&
@@ -46,7 +46,7 @@ void Estimator::recordDiagnostic(EventKind kind, const State &before,
   e.dt = dt;
   e.nis = nis;
   e.innovation = innovation;
-  e.gauge_residual = std::numeric_limits<double>::quiet_NaN();
+  e.gauge_residual = gauge_residual;
   e.reset_id = diag_reset_id;
   e.h_rows = h_rows;
   e.poses = uint32_t(after.poses.size());

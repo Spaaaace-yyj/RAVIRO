@@ -152,13 +152,14 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   int diag_rows = 0;
   double diag_nis = std::numeric_limits<double>::quiet_NaN();
   double diag_innovation = std::numeric_limits<double>::quiet_NaN();
+  double diag_gauge_residual = std::numeric_limits<double>::quiet_NaN();
   int n = s.P.rows();
   // Only plane+clone columns are directly measured by structureless tracks.
   // Keep the iterated pass in the ORIGINAL prior error coordinates and
   // enforce the same four-dimensional gauge there before compression.
   int gauge_dim = s.firstLandmark()-21;
   M N;
-  if (cfg.gauge_consistency) {
+  if (cfg.gauge_consistency || cfg.diagnostic_ledger) {
     N = base.gaugeBasis(base.x.p).middleRows(21,gauge_dim);
   }
   D delta = D::Zero(n);
@@ -232,6 +233,14 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         for (int j = s.firstPose(); j < s.firstLandmark(); j += 6)
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
+      }
+      if (pass && cfg.diagnostic_ledger) {
+        const double residual =
+            (J.middleCols(21,gauge_dim)*N).norm();
+        if (!std::isfinite(diag_gauge_residual))
+          diag_gauge_residual = residual;
+        else
+          diag_gauge_residual = std::max(diag_gauge_residual, residual);
       }
       if (pass && cfg.gauge_consistency && cfg.gauge_projection) {
         // Minimum-norm adjustment on the measured subspace only.
@@ -352,6 +361,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   }
   if (cfg.diagnostic_ledger && diag_applied && &s == &prior)
     recordDiagnostic(EventKind::kMsckfFinal, before_fuse, s, 0., diag_nis,
-                     diag_innovation, uint32_t(diag_rows));
+                     diag_innovation, uint32_t(diag_rows),
+                     kDiagnosticFlagAccepted, diag_gauge_residual);
 }
 } // namespace raviro
