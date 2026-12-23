@@ -135,10 +135,12 @@ M Estimate::gaugeBasis(const V &origin) const {
   }
   return N;
 }
-void Estimate::correct(const D &dx, bool reset_covariance) {
+void Estimate::correct(const D &dx, bool reset_covariance,
+                       bool apply_gauge_reset) {
   const V origin = x.p;
   M G;
-  const bool constrain = reset_covariance && gauge_consistency && gauge_reset;
+  const bool constrain = reset_covariance && gauge_consistency && gauge_reset &&
+                         apply_gauge_reset;
   if (constrain) G = gaugeBasis(origin);
 
   auto rotate = [&](Pose &p, int k) {

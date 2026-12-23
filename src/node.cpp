@@ -973,6 +973,8 @@ public:
     cfg.gauge_consistency = startupParam("vision.gauge_consistency", false);
     cfg.gauge_projection = startupParam("vision.gauge_projection", true);
     cfg.gauge_reset = startupParam("vision.gauge_reset", true);
+    cfg.gauge_reset_landmarks = startupParam("vision.gauge_reset_landmarks", true);
+    cfg.gauge_reset_msckf = startupParam("vision.gauge_reset_msckf", true);
     cfg.visual_gyro_bias_gain = startupParam("vision.gyro_bias_gain", 1.);
     cfg.rotation_tracking = startupParam("vision.rotation_tracking", false);
     cfg.gyro_bias_guard = startupParam("imu.gyro_bias_guard", false);

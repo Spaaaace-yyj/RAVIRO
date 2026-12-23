@@ -174,7 +174,7 @@ bool Estimator::visualUpdate(Estimate &s,const M &H,const D &r,double sigma,doub
   s.P.noalias()-=C*KT;
   s.limitGyroBiasGain(KT,S,gain,&s.P);
   s.P=((s.P+s.P.transpose())*.5).eval();
-  s.correct(dx);
+  s.correct(dx, true, cfg.gauge_reset_landmarks);
   return true;
 }
 } // namespace raviro

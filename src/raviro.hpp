@@ -40,6 +40,8 @@ struct Config {
   bool gauge_consistency = false;
   bool gauge_projection = true;
   bool gauge_reset = true;
+  bool gauge_reset_landmarks = true;
+  bool gauge_reset_msckf = true;
   double visual_gyro_bias_gain = 1.;
   // P2.3: opt-in stereo relative-rotation verification,
   // stationary angular-rate updates, and corroboration of visual bias gains.
@@ -123,7 +125,8 @@ struct Estimate {
   bool gauge_projection = true;
   bool gauge_reset = true;
   M gaugeBasis(const V &origin) const;
-  void correct(const D &, bool reset_covariance = true);
+  void correct(const D &, bool reset_covariance = true,
+               bool apply_gauge_reset = true);
   void limitGyroBiasDelta(D &delta, const V &gain) const;
   void limitGyroBiasDelta(D &delta, double gain) const { limitGyroBiasDelta(delta,V::Constant(gain)); }
   // KT is the unconstrained optimal gain transpose on entry. For visual

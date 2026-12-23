@@ -357,7 +357,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     }
     // Pass 0 is a nominal linearization point, not a posterior. Its
     // covariance is not used by factor(); keep the original prior.
-    s.correct(delta,pass!=0);
+    s.correct(delta,pass!=0,cfg.gauge_reset_msckf);
   }
   if (cfg.diagnostic_ledger && diag_applied && &s == &prior)
     recordDiagnostic(EventKind::kMsckfFinal, before_fuse, s, 0., diag_nis,
