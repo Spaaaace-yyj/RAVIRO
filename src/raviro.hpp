@@ -38,6 +38,8 @@ struct Config {
   // P2.2: preserve the translation/world-yaw gauge in visual relinearization
   // and covariance reset; conservative partial update of gyro bias.
   bool gauge_consistency = false;
+  bool gauge_projection = true;
+  bool gauge_reset = true;
   double visual_gyro_bias_gain = 1.;
   // P2.3: opt-in stereo relative-rotation verification,
   // stationary angular-rate updates, and corroboration of visual bias gains.
@@ -118,6 +120,8 @@ struct Estimate {
   Estimate();
   void propagate(double dt, const Config &);
   bool gauge_consistency = false;
+  bool gauge_projection = true;
+  bool gauge_reset = true;
   M gaugeBasis(const V &origin) const;
   void correct(const D &, bool reset_covariance = true);
   void limitGyroBiasDelta(D &delta, const V &gain) const;

@@ -233,7 +233,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
       }
-      if (pass && cfg.gauge_consistency) {
+      if (pass && cfg.gauge_consistency && cfg.gauge_projection) {
         // Minimum-norm adjustment on the measured subspace only.
         auto measured = J.middleCols(21,gauge_dim);
         // Do not invent a direct measurement of an unused plane, jump,

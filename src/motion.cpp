@@ -138,7 +138,7 @@ M Estimate::gaugeBasis(const V &origin) const {
 void Estimate::correct(const D &dx, bool reset_covariance) {
   const V origin = x.p;
   M G;
-  const bool constrain = reset_covariance && gauge_consistency;
+  const bool constrain = reset_covariance && gauge_consistency && gauge_reset;
   if (constrain) G = gaugeBasis(origin);
 
   auto rotate = [&](Pose &p, int k) {
@@ -451,6 +451,8 @@ Estimator::Estimator(Config c) : cfg(c) {
     throw std::invalid_argument(
         "metric initialization requires stereo or a co-visible camera and ToF");
   prior.gauge_consistency = output.gauge_consistency = cfg.gauge_consistency;
+  prior.gauge_projection = output.gauge_projection = cfg.gauge_projection;
+  prior.gauge_reset = output.gauge_reset = cfg.gauge_reset;
   diagnostics.configure(cfg.diagnostic_ledger,cfg.diagnostic_capacity,cfg.diagnostic_record_imu);
   if (!cfg.tof_enabled)
     stats.tof_result = "disabled";

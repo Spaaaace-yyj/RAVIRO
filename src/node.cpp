@@ -971,6 +971,8 @@ public:
     cfg.persistent_vision = startupParam("vision.persistent_updates", false);
     cfg.visual_innovation_gate = startupParam("vision.innovation_gate", false);
     cfg.gauge_consistency = startupParam("vision.gauge_consistency", false);
+    cfg.gauge_projection = startupParam("vision.gauge_projection", true);
+    cfg.gauge_reset = startupParam("vision.gauge_reset", true);
     cfg.visual_gyro_bias_gain = startupParam("vision.gyro_bias_gain", 1.);
     cfg.rotation_tracking = startupParam("vision.rotation_tracking", false);
     cfg.gyro_bias_guard = startupParam("imu.gyro_bias_guard", false);
