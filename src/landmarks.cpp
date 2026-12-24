@@ -28,6 +28,7 @@ bool Estimator::promote(const Track &tr) {
   if (!scale || cfg.landmarks_per_camera == 0 || tr.size() < 4 ||
       tr.back().t != t)
     return false;
+  prior.ensureGauge();
   const int camera = tr.front().camera;
   int count = 0;
   for (const auto &lm : prior.landmarks)
@@ -95,8 +96,11 @@ bool Estimator::promote(const Track &tr) {
   M Jp = qr.householderQ().adjoint() * J;
   D rp = qr.householderQ().adjoint() * r;
   int rows = int(G.rows()) - 3;
+  M J0=Jp.bottomRows(rows);
+  const double gauge_raw=cfg.diagnostic_ledger ?
+      (J0*prior.activeGaugeBasis()).norm() : std::numeric_limits<double>::quiet_NaN();
+  prior.constrainGauge(J0);
   if (cfg.visual_innovation_gate) {
-    const M J0 = Jp.bottomRows(rows);
     const D r0 = rp.tail(rows);
     M S = J0 * prior.P * J0.transpose();
     S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
@@ -112,16 +116,16 @@ bool Estimator::promote(const Track &tr) {
   const State before = prior.x;
   prior.augmentLandmark({tr.id, X, camera}, W, noise);
   M H = M::Zero(rows, prior.P.cols());
-  H.leftCols(J.cols()) = Jp.bottomRows(rows);
-  double gauge_residual = std::numeric_limits<double>::quiet_NaN();
+  H.leftCols(J.cols()) = J0;
+  double gauge_post = std::numeric_limits<double>::quiet_NaN();
   if (cfg.diagnostic_ledger)
-    gauge_residual = (H*prior.gaugeBasis(prior.x.p)).norm();
+    gauge_post = (H*prior.activeGaugeBasis()).norm();
   double nis = std::numeric_limits<double>::quiet_NaN();
   const bool applied = visualUpdate(prior,H,rp.tail(rows),cfg.pixel_sigma,&nis);
   if (cfg.diagnostic_ledger && applied)
     recordDiagnostic(EventKind::kLandmarkPromote, before, prior, 0., nis,
                      rp.tail(rows).norm(), uint32_t(rows),
-                     kDiagnosticFlagAccepted, gauge_residual);
+                     kDiagnosticFlagAccepted, gauge_raw, gauge_post);
   stats.map_added++;
   return true;
 }
@@ -130,6 +134,7 @@ bool Estimator::observeLandmark(const Track &tr) {
   int index = prior.landmarkIndex(tr.id);
   if (index < 0 || tr.empty() || tr.back().t != t)
     return false;
+  prior.ensureGauge();
   const int id = int((index - prior.firstLandmark()) / 3);
   int used = 0;
   bool stereo = false;
@@ -145,6 +150,10 @@ bool Estimator::observeLandmark(const Track &tr) {
     M H = M::Zero(2, prior.P.cols());
     H.block(0, prior.firstLandmark() - 6, 2, 6) = J;
     H.block(0, index, 2, 3) = G;
+    double gauge_raw = std::numeric_limits<double>::quiet_NaN();
+    if (cfg.diagnostic_ledger)
+      gauge_raw = (H*prior.activeGaugeBasis()).norm();
+    prior.constrainGauge(H);
     const double sigma = cfg.pixel_sigma;
     Eigen::Matrix2d S = H * prior.P * H.transpose();
     S.diagonal().array() += sigma * sigma;
@@ -153,14 +162,15 @@ bool Estimator::observeLandmark(const Track &tr) {
     if (!solver.isPositive() || r.norm() > 8 || r.dot(solver.solve(r)) > 9.21)
       continue;
     const State before = prior.x;
-    double gauge_residual = std::numeric_limits<double>::quiet_NaN();
+    double gauge_post = std::numeric_limits<double>::quiet_NaN();
     if (cfg.diagnostic_ledger)
-      gauge_residual = (H*prior.gaugeBasis(prior.x.p)).norm();
+      gauge_post = (H*prior.activeGaugeBasis()).norm();
     double nis = std::numeric_limits<double>::quiet_NaN();
     const bool applied = visualUpdate(prior,H,r,sigma,&nis);
     if (cfg.diagnostic_ledger && applied)
       recordDiagnostic(EventKind::kLandmarkObserve, before, prior, 0., nis,
-                       r.norm(), 2, kDiagnosticFlagAccepted, gauge_residual);
+                       r.norm(), 2, kDiagnosticFlagAccepted, gauge_raw, gauge_post);
+    if (!applied) continue;
     used++;
     stereo |= u.camera != prior.landmarks[id].camera;
   }

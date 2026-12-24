@@ -39,6 +39,10 @@ struct Config {
   // and covariance reset; conservative partial update of gyro bias.
   bool gauge_consistency = false;
   bool gauge_projection = true;
+  // P25: transport one initialized unobservable basis through actual state
+  // transformations instead of forcing the covariance to a new gauge.
+  bool transported_gauge = false;
+  bool fixed_linearization = false; // one MSCKF update about the batch prior
   bool gauge_reset = true;
   // P24-D: landmark H has an exact gauge nullspace (measured |H*N| ~1e-11).
   // Keep the historical true default for P2.2/P2.3 synthetic compatibility;
@@ -129,6 +133,11 @@ struct Estimate {
   bool gauge_projection = true;
   bool gauge_reset = true;
   M gaugeBasis(const V &origin) const;
+  bool transported_gauge = false;
+  M gauge_reference;  // n x 4, in the SAME coordinates as P
+  void ensureGauge();
+  M activeGaugeBasis() const;
+  void constrainGauge(M &H) const;
   void correct(const D &, bool reset_covariance = true,
                bool apply_gauge_reset = true);
   void limitGyroBiasDelta(D &delta, const V &gain) const;
@@ -225,13 +234,15 @@ struct Estimator {
                         uint32_t h_rows = 0,
                         uint32_t flags = kDiagnosticFlagAccepted,
                         double gauge_residual =
-                            std::numeric_limits<double>::quiet_NaN());
+                            std::numeric_limits<double>::quiet_NaN(),
+                        double gauge_post = std::numeric_limits<double>::quiet_NaN());
 
   void range(double, const cv::Mat &);
   void images(double, const std::array<cv::Mat, 3> &);
   std::string health() const;
 
 private:
+  friend struct P25TestAccess;
   std::array<Frontend, 3> front;
   V ga = V::Zero(), gw = V::Zero();
   int init = 0, bad_planes = 0, plane_init_frames = 0;
@@ -251,4 +262,6 @@ private:
 R skew(const V &);
 R expSO3(const V &);
 R jr(const V &);
+// Project only measured columns onto the complement of the supplied gauge.
+void projectGauge(M &H, const M &N);
 } // namespace raviro

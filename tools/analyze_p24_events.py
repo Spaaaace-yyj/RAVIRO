@@ -13,7 +13,10 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
-FMT = '<QQq' + 'd' * 6 + 'I' * 5 + 'B' * 4 + 'd' * 44 + 'd' * 21
+FMT_V1 = '<QQq' + 'd' * 6 + 'I' * 5 + 'B' * 4 + 'd' * 44 + 'd' * 21
+FMT_V2 = FMT_V1 + 'IIfffBBBB'
+FMT_V3 = FMT_V1 + "d"  # P25: post-projection gauge residual
+FMT = FMT_V3
 HEADER_FMT = '<QII'
 KINDS = {0: 'unknown', 1: 'initialize', 2: 'propagate', 3: 'imu_input',
          4: 'landmark_promote', 5: 'landmark_observe', 6: 'msckf_final',
@@ -40,13 +43,14 @@ def load_events(path):
     if len(raw) < 16:
         raise ValueError('ledger too short')
     magic, version, record_size = struct.unpack_from(HEADER_FMT, raw, 0)
-    if magic != 0x50495641524f5032 or version != 1:
+    if magic != 0x50495641524f5032 or version not in (1, 2, 3):
         raise ValueError('bad ledger header')
-    if record_size != struct.calcsize(FMT):
-        raise ValueError(f'record size {record_size} != {struct.calcsize(FMT)}')
+    fmt = {1: FMT_V1, 2: FMT_V2, 3: FMT_V3}[version]
+    if record_size != struct.calcsize(fmt):
+        raise ValueError(f'record size {record_size} != {struct.calcsize(fmt)}')
     events = []
     for off in range(16, len(raw) - record_size + 1, record_size):
-        v = struct.unpack_from(FMT, raw, off)
+        v = struct.unpack_from(fmt, raw, off)
         e = {
             'seq': v[0], 'frame_seq': v[1], 'stamp_ns': v[2], 't': v[3],
             'dt': v[4], 'nis': v[5], 'innovation': v[6],
@@ -62,7 +66,20 @@ def load_events(path):
             'bg_before': np.array(v[50:53]), 'bg_after': np.array(v[53:56]),
             'ba_before': np.array(v[56:59]), 'ba_after': np.array(v[59:62]),
             'P_diag': np.array(v[62:83]),
+            'version': version,
+            'gauge_post': v[83] if version == 3 else float('nan'),
         }
+        if version == 2:
+            e.update({
+                'landmark_index': v[83], 'track_id': v[84],
+                'depth': v[85], 'depth_sigma': v[86], 'track_age': v[87],
+                'camera': v[88],
+            })
+        else:
+            e.update({
+                'landmark_index': 0, 'track_id': 0, 'depth': float('nan'),
+                'depth_sigma': float('nan'), 'track_age': 0.0, 'camera': 255,
+            })
         e['kind_name'] = KINDS.get(e['kind'], f'unknown_{e["kind"]}')
         events.append(e)
     return events
@@ -143,7 +160,7 @@ def summarize(events, bag=None, windows=DEFAULT_WINDOWS):
     # Detect sequence gaps caused by the bounded queue. Dropped records are
     # not present in the file; a non-contiguous seq exposes them.
     seq_gaps = [b['seq'] - a['seq'] - 1 for a, b in zip(events, events[1:])
-                if b['seq'] != a['seq'] + 1]
+                if b['reset_id'] == a['reset_id'] and b['seq'] > a['seq'] + 1]
     drops = int(sum(seq_gaps))
     # Event chain continuity: each before snapshot should equal the previous
     # after snapshot up to the record that follows; a break means an unlogged
@@ -188,12 +205,13 @@ def summarize(events, bag=None, windows=DEFAULT_WINDOWS):
             'h_rows': finite_stats([e['h_rows'] for e in es]),
             'innovation': finite_stats([e['innovation'] for e in es]),
             'nis': finite_stats([e['nis'] for e in es]),
+            'gauge_residual': finite_stats([e['gauge_residual'] for e in es]),
+            'gauge_post': finite_stats([e['gauge_post'] for e in es]),
             'p_trace': {},
             'world_rotvec_sum_deg': np.degrees(world.sum(axis=0)).tolist(),
             'body_rotvec_sum_deg': np.degrees(body.sum(axis=0)).tolist(),
             'world_rotvec_abs_sum_deg': np.degrees(np.abs(world).sum(axis=0)).tolist(),
-            'world_yaw_sum_deg': float(np.degrees(np.sum([
-                e['world_yaw_deg'] for e in es]))),
+            'world_yaw_sum_deg': float(np.sum([e['world_yaw_deg'] for e in es])),
             'max_p_trace': float(np.max([e['p_trace'] for e in es])),
             'input_masks': dict(Counter(int(e['input_mask']) for e in es)),
             'map_count_first_last': [es[0]['map_count'], es[-1]['map_count']],
@@ -212,8 +230,7 @@ def summarize(events, bag=None, windows=DEFAULT_WINDOWS):
                     'count': len(sel),
                     'world_rotvec_sum_deg': np.degrees(np.array(
                         [e['world_rotvec'] for e in sel]).sum(axis=0)).tolist(),
-                    'world_yaw_sum_deg': float(np.degrees(sum(
-                        e['world_yaw_deg'] for e in sel))),
+                    'world_yaw_sum_deg': float(sum(e['world_yaw_deg'] for e in sel)),
                 }
         net = None
         if es:

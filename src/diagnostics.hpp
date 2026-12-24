@@ -55,8 +55,10 @@ struct DiagnosticEvent {
   double ba_before[3] = {0, 0, 0};
   double ba_after[3] = {0, 0, 0};
   double P_diag[21] = {};
+  double gauge_post = std::numeric_limits<double>::quiet_NaN();
+
 };
-static_assert(sizeof(DiagnosticEvent) == 616,
+static_assert(sizeof(DiagnosticEvent) == 624,
               "DiagnosticEvent layout must match tools/analyze_p24_events.py");
 constexpr uint32_t kDiagnosticFlagAccepted = 1u << 0;
 constexpr uint32_t kDiagnosticFlagFinal = 1u << 1;
@@ -66,7 +68,7 @@ struct DiagnosticFileHeader {
   uint32_t record_size;
 };
 constexpr uint64_t kDiagnosticMagic = 0x50495641524f5032ULL; // "2PROVAP"
-constexpr uint32_t kDiagnosticVersion = 1;
+constexpr uint32_t kDiagnosticVersion = 3;
 static_assert(sizeof(DiagnosticFileHeader) == 16,
               "DiagnosticFileHeader must match the Python ledger reader");
 class DiagnosticLedger {

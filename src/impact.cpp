@@ -10,7 +10,14 @@ D variance() {
 } // namespace
 void Estimate::propose() {
   // Insert after plane, before pose clones. The jump is independent of x^-.
+  ensureGauge();
   int k = P.rows(), m = k - 24;
+  if (transported_gauge) {
+    M N=M::Zero(k+9,4);
+    N.topRows(24)=gauge_reference.topRows(24);
+    N.bottomRows(m)=gauge_reference.bottomRows(m);
+    gauge_reference.swap(N);
+  }
   M augmented = M::Zero(k + 9, k + 9);
   augmented.topLeftCorner(24, 24) = P.topLeftCorner(24, 24);
   augmented.topRightCorner(24, m) = P.topRightCorner(24, m);
@@ -31,10 +38,7 @@ void Estimate::resolve(bool keep) {
     H.middleCols(24, 9).setIdentity();
     update(H, -jump, 0);
   }
-  int m = P.rows() - 33;
-  P.middleRows(24, m) = P.bottomRows(m).eval();
-  P.middleCols(24, m) = P.rightCols(m).eval();
-  P.conservativeResize(24 + m, 24 + m);
+  eraseBlock(24,9);
   jump.resize(0);
 }
 void Estimator::decide() {

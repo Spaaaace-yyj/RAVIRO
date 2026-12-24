@@ -34,6 +34,7 @@ Estimate::Estimate() {
   P = s.array().square().matrix().asDiagonal();
 }
 void Estimate::propagate(double h, const Config &c) {
+  ensureGauge();
   const R I = R::Identity();
   // Do not claim input-conditioned precision across a missing IMU interval.
   if (c.hybrid_imu && input_age >= .025) input_mask = 0;
@@ -97,6 +98,8 @@ void Estimate::propagate(double h, const Config &c) {
   }
   Q.block<3, 3>(15, 15) = 1e-8 * h * I;
   Q.block<3, 3>(18, 18) = 1e-5 * h * I;
+  if (transported_gauge)
+    gauge_reference.topRows(21)=(F*gauge_reference.topRows(21)).eval();
   P.topRows(21) = (F * P.topRows(21)).eval();
   P.leftCols(21) = (P.leftCols(21) * F.transpose()).eval();
   P.topLeftCorner(21, 21) += Q;
@@ -135,11 +138,38 @@ M Estimate::gaugeBasis(const V &origin) const {
   }
   return N;
 }
+void projectGauge(M &H, const M &N) {
+  if (!H.rows() || H.cols()!=N.rows()) return;
+  M support=N;
+  std::vector<int> unused;
+  for (int j=0; j<H.cols(); ++j)
+    if (H.col(j).squaredNorm()==0.) { support.row(j).setZero(); unused.push_back(j); }
+  // Rank-revealing orthogonal projection; zero rows stay zero. Avoid normal
+  // equations on large position/yaw columns or rank-deficient supports.
+  Eigen::ColPivHouseholderQR<M> qr(support);
+  const int rank=qr.rank();
+  if (!rank) return;
+  M Q=qr.householderQ()*M::Identity(support.rows(),rank);
+  H -= ((H*Q)*Q.transpose()).eval();
+  for (int j : unused) H.col(j).setZero();
+}
+void Estimate::ensureGauge() {
+  if (transported_gauge && !gauge_reference.size())
+    gauge_reference=gaugeBasis(x.p);
+}
+M Estimate::activeGaugeBasis() const {
+  return (transported_gauge && gauge_reference.size()) ?
+      gauge_reference : gaugeBasis(x.p);
+}
+void Estimate::constrainGauge(M &H) const {
+  if (transported_gauge) projectGauge(H,activeGaugeBasis());
+}
 void Estimate::correct(const D &dx, bool reset_covariance,
                        bool apply_gauge_reset) {
+  if (reset_covariance) ensureGauge();
   const V origin = x.p;
   M G;
-  const bool constrain = reset_covariance && gauge_consistency && gauge_reset &&
+  const bool constrain = reset_covariance && !transported_gauge && gauge_consistency && gauge_reset &&
                          apply_gauge_reset;
   if (constrain) G = gaugeBasis(origin);
 
@@ -150,6 +180,8 @@ void Estimate::correct(const D &dx, bool reset_covariance,
     if (reset_covariance && u.squaredNorm() > 1e-20) {
       R J = jr(u);
       if (constrain) G.middleRows(k,3) = (J*G.middleRows(k,3)).eval();
+      if (transported_gauge)
+        gauge_reference.middleRows(k,3)=(J*gauge_reference.middleRows(k,3)).eval();
       P.middleRows(k, 3) = (J * P.middleRows(k, 3)).eval();
       P.middleCols(k, 3) = (P.middleCols(k, 3) * J.transpose()).eval();
     }
@@ -167,6 +199,8 @@ void Estimate::correct(const D &dx, bool reset_covariance,
     if (reset_covariance) {
       M J = tangent(n).transpose() * B / raw.norm();
       if (constrain) G.middleRows(21,2) = (J*G.middleRows(21,2)).eval();
+      if (transported_gauge)
+        gauge_reference.middleRows(21,2)=(J*gauge_reference.middleRows(21,2)).eval();
       P.middleRows(21, 2) = (J * P.middleRows(21, 2)).eval();
       P.middleCols(21, 2) = (P.middleCols(21, 2) * J.transpose()).eval();
     }
@@ -241,10 +275,14 @@ void Estimate::update(const M &H, const D &innovation, double sigma, double gyro
                       bool apply_gauge_reset) {
   update(H,innovation,sigma,V::Constant(gyro_bias_gain),apply_gauge_reset);
 }
-void Estimate::update(const M &H, const D &innovation, double sigma, const V &gyro_bias_gain,
+void Estimate::update(const M &raw_H, const D &innovation, double sigma, const V &gyro_bias_gain,
                       bool apply_gauge_reset) {
-  if (!H.rows())
+  if (!raw_H.rows())
     return;
+  ensureGauge();
+  M corrected;
+  if (transported_gauge) { corrected=raw_H; constrainGauge(corrected); }
+  const M &H=transported_gauge ? corrected : raw_H;
   M C = P * H.transpose(), S = H * C;
   S.diagonal().array() += sigma * sigma;
   Eigen::LDLT<M> solver(S);
@@ -266,6 +304,7 @@ void Estimate::update(const M &H, const D &innovation, double sigma, const V &gy
 // to construct w. Observe w, NOT the same raw gyro again as independent data.
 bool Estimate::zeroAngularRate(double sigma, double *nis) {
   if ((input_mask & 7)!=7 || jump.size() || !x.w.allFinite()) return false;
+  ensureGauge();
   const M C=P.middleCols(12,3);
   R S=P.block<3,3>(12,12); S.diagonal().array()+=sigma*sigma;
   Eigen::LDLT<R> solver(S);
@@ -292,6 +331,7 @@ bool Estimate::zeroAngularRate(double sigma, double *nis) {
   return true;
 }
 int Estimate::updateImu(const V &g, const V &a, const Config &cfg, double *nis) {
+  ensureGauge();
   if (nis) *nis=std::numeric_limits<double>::quiet_NaN();
   // In the healthy group, replace the old rate with the current input
   // minus bias. This is a stochastic state transformation, not an EKF
@@ -317,6 +357,8 @@ int Estimate::updateImu(const V &g, const V &a, const Config &cfg, double *nis) 
                        double sigma) {
       // Transform only affected rows/columns, including all cross terms.
       // Evaluate both products before assigning into aliases.
+      if (transported_gauge)
+        gauge_reference.middleRows(row,3)=(J*gauge_reference.topRows(21)).eval();
       P.middleRows(row, 3) = (J * P.topRows(21)).eval();
       P.middleCols(row, 3) = (P.leftCols(21) * J.transpose()).eval();
       P.block<3,3>(row,row).diagonal().array() += sigma*sigma;
@@ -366,6 +408,11 @@ int Estimate::updateImu(const V &g, const V &a, const Config &cfg, double *nis) 
     z(k++) /= sigma;
   }
   if (!k) return mask;
+  if (transported_gauge) {
+    M measured=H.topRows(k);
+    projectGauge(measured,gauge_reference.topRows(21));
+    H.topRows(k)=measured;
+  }
   const M C = P.leftCols(21) * H.topRows(k).transpose();
   M S = H.topRows(k) * C.topRows(21);
   S.diagonal().array() += 1.;
@@ -381,7 +428,15 @@ int Estimate::updateImu(const V &g, const V &a, const Config &cfg, double *nis) 
   return mask;
 }
 void Estimate::clone(double time) {
+  ensureGauge();
   int k = firstLandmark(), n = P.rows(), tail = n - k;
+  if (transported_gauge) {
+    M N(n+6,4);
+    N.topRows(k)=gauge_reference.topRows(k);
+    N.middleRows(k,6)=gauge_reference.topRows(6);
+    N.bottomRows(tail)=gauge_reference.bottomRows(tail);
+    gauge_reference.swap(N);
+  }
   Clone c;
   c.t = time;
   c.rot = x.rot;
@@ -400,7 +455,12 @@ void Estimate::clone(double time) {
   P.swap(augmented);
 }
 void Estimate::eraseBlock(int k, int count) {
+  ensureGauge();
   int tail = P.rows() - k - count;
+  if (transported_gauge) {
+    gauge_reference.middleRows(k,tail)=gauge_reference.bottomRows(tail).eval();
+    gauge_reference.conservativeResize(k+tail,4);
+  }
   P.middleRows(k, tail) = P.bottomRows(tail).eval();
   P.middleCols(k, tail) = P.rightCols(tail).eval();
   P.conservativeResize(k + tail, k + tail);
@@ -419,6 +479,13 @@ int Estimate::landmarkIndex(uint64_t id) const {
 void Estimate::augmentLandmark(const Landmark &lm, const M &A, const R &noise) {
   // Conditional augmentation: new landmark error A*dx + measurement noise.
   // Retains all cross-correlation; the old state's marginal is unchanged.
+  ensureGauge();
+  if (transported_gauge) {
+    M New = A*gauge_reference;
+    int old=gauge_reference.rows();
+    gauge_reference.conservativeResize(old+3,4);
+    gauge_reference.bottomRows(3)=New;
+  }
   M cross = A * P;
   R variance = cross * A.transpose() + noise;
   int k = P.rows();
@@ -454,6 +521,10 @@ Estimator::Estimator(Config c) : cfg(c) {
   if (!cfg.stereo_enabled() && !cfg.tof_enabled)
     throw std::invalid_argument(
         "metric initialization requires stereo or a co-visible camera and ToF");
+  if (cfg.transported_gauge && (!cfg.gauge_consistency || !cfg.gauge_projection ||
+      !cfg.persistent_vision || !cfg.hybrid_imu || !cfg.stereo_enabled() || cfg.tof_enabled))
+    throw std::invalid_argument("transported gauge requires persistent hybrid stereo and ToF disabled");
+  prior.transported_gauge = output.transported_gauge = cfg.transported_gauge;
   prior.gauge_consistency = output.gauge_consistency = cfg.gauge_consistency;
   prior.gauge_projection = output.gauge_projection = cfg.gauge_projection;
   prior.gauge_reset = output.gauge_reset = cfg.gauge_reset;

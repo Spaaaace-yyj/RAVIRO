@@ -743,6 +743,8 @@ class Node : public rclcpp::Node {
         << " visual_dp=" << s.visual_dp << " visual_dv=" << s.visual_dv
         << " visual_dr=" << s.visual_dr
         << " gauge_consistency=" << f.cfg.gauge_consistency
+        << " transported_gauge=" << f.cfg.transported_gauge
+        << " fixed_linearization=" << f.cfg.fixed_linearization
         << " gyro_bias_gain=" << f.cfg.visual_gyro_bias_gain
         << " rotation_tracking=" << f.cfg.rotation_tracking
         << " gyro_bias_guard=" << f.cfg.gyro_bias_guard
@@ -972,6 +974,8 @@ public:
     cfg.visual_innovation_gate = startupParam("vision.innovation_gate", false);
     cfg.gauge_consistency = startupParam("vision.gauge_consistency", false);
     cfg.gauge_projection = startupParam("vision.gauge_projection", true);
+    cfg.transported_gauge = startupParam("vision.transported_gauge", false);
+    cfg.fixed_linearization = startupParam("vision.fixed_linearization", false);
     cfg.gauge_reset = startupParam("vision.gauge_reset", true);
     cfg.gauge_reset_landmarks = startupParam("vision.gauge_reset_landmarks", true);
     cfg.gauge_reset_msckf = startupParam("vision.gauge_reset_msckf", true);

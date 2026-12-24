@@ -146,6 +146,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   stats.visual_candidates += tracks.size();
   if (tracks.empty())
     return;
+  s.ensureGauge();
   Estimate base = s;
   const State before_fuse = base.x;
   bool diag_applied = false;
@@ -153,6 +154,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   double diag_nis = std::numeric_limits<double>::quiet_NaN();
   double diag_innovation = std::numeric_limits<double>::quiet_NaN();
   double diag_gauge_residual = std::numeric_limits<double>::quiet_NaN();
+  double diag_gauge_post = std::numeric_limits<double>::quiet_NaN();
   int n = s.P.rows();
   // Only plane+clone columns are directly measured by structureless tracks.
   // Keep the iterated pass in the ORIGINAL prior error coordinates and
@@ -160,7 +162,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   int gauge_dim = s.firstLandmark()-21;
   M N;
   if (cfg.gauge_consistency || cfg.diagnostic_ledger) {
-    N = base.gaugeBasis(base.x.p).middleRows(21,gauge_dim);
+    N = base.activeGaugeBasis().middleRows(21,gauge_dim);
   }
   D delta = D::Zero(n);
   int rows = 0;
@@ -169,7 +171,9 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   M H(rows, n);
   D z(rows);
   std::vector<uchar> accepted(tracks.size(), 1);
-  for (int pass = 0; pass < 2; pass++) {
+  const int passes = cfg.fixed_linearization ? 1 : 2;
+  for (int pass = 0; pass < passes; pass++) {
+    const bool commit = pass == passes-1;
     int k = 0, st = 0, mo = 0, rt = 0, current = 0, now_stereo = 0, planar = 0;
     std::array<int, 3> used{};
     double newest = -100., newest_metric = -100.;
@@ -179,7 +183,8 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
                         stats.tof_result == "plane initialized");
     struct Result {
       M J;
-      D r;
+      D r, z;
+      double gauge_raw=std::numeric_limits<double>::quiet_NaN();
       bool stereo = false, on_plane = false, valid = false, geometry_failed = false;
     };
     std::vector<Result> results(tracks.size());
@@ -205,20 +210,6 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         if (!pass && cfg.visual_innovation_gate) accepted[index] = 0;
         return;
       }
-      if (!pass && cfg.visual_innovation_gate) {
-        M S = J * base.P * J.transpose();
-        S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
-        Eigen::LDLT<M> solve(S);
-        const double dof = r.size();
-        // Wilson-Hilferty approximation to chi-square 99.9% threshold.
-        const double threshold = dof * std::pow(1. - 2./(9.*dof) +
-                                   3.0902*std::sqrt(2./(9.*dof)), 3);
-        if (!solve.isPositive() || !r.allFinite() ||
-            r.dot(solve.solve(r)) > threshold) {
-          accepted[index] = 0;
-          return;
-        }
-      }
       if (pass) {
         if (on_plane) {
           M B0(3, 2), B1(3, 2);
@@ -234,28 +225,44 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
           J.middleCols(j, 3) =
               (J.middleCols(j, 3) * jr(delta.segment<3>(j))).eval();
       }
-      if (pass && cfg.diagnostic_ledger) {
-        const double residual =
-            (J.middleCols(21,gauge_dim)*N).norm();
-        if (!std::isfinite(diag_gauge_residual))
-          diag_gauge_residual = residual;
-        else
-          diag_gauge_residual = std::max(diag_gauge_residual, residual);
-      }
-      if (pass && cfg.gauge_consistency && cfg.gauge_projection) {
-        // Minimum-norm adjustment on the measured subspace only.
+      // z must be expressed in the prior error coordinates. Compute it
+      // using the actual derivative; then project the measurement Jacobian.
+      // Preserve legacy behavior with transported_gauge=false for A/B.
+      if (cfg.transported_gauge)
+        result.z = r + J*delta;
+      if (commit && cfg.diagnostic_ledger)
+        result.gauge_raw = (J.middleCols(21,gauge_dim)*N).norm();
+      if (cfg.transported_gauge) {
+        M measured=J.middleCols(21,gauge_dim);
+        projectGauge(measured,N);
+        J.middleCols(21,gauge_dim)=measured;
+      } else if (pass && cfg.gauge_consistency && cfg.gauge_projection) {
+        // Legacy P24-D prior-coordinate OC; retained as a comparison.
         auto measured = J.middleCols(21,gauge_dim);
-        // Do not invent a direct measurement of an unused plane, jump,
-        // or clone just to satisfy the gauge constraint.
-        M support = N;
+        M support=N;
         if (!on_plane) support.topRows(3).setZero();
-        const int first = s.firstPose()-21;
+        const int first=s.firstPose()-21;
         if (first>3) support.middleRows(3,first-3).setZero();
         for (int j=first; j<gauge_dim; j+=6)
-          if (measured.middleCols(j,6).squaredNorm() == 0.)
+          if (measured.middleCols(j,6).squaredNorm()==0.)
             support.middleRows(j,6).setZero();
-        const M plus = (support.transpose()*support).ldlt().solve(support.transpose());
-        measured -= (measured*support*plus).eval();
+        const M plus=(support.transpose()*support).ldlt().solve(support.transpose());
+        measured-=(measured*support*plus).eval();
+      }
+      if (!cfg.transported_gauge) result.z=r+J*delta;
+      if (!pass && cfg.visual_innovation_gate) {
+        M S = J * base.P * J.transpose();
+        S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
+        Eigen::LDLT<M> solve(S);
+        const double dof = r.size();
+        // Wilson-Hilferty approximation to chi-square 99.9% threshold.
+        const double threshold = dof * std::pow(1. - 2./(9.*dof) +
+                                   3.0902*std::sqrt(2./(9.*dof)), 3);
+        if (!solve.isPositive() || !r.allFinite() ||
+            r.dot(solve.solve(r)) > threshold) {
+          accepted[index] = 0;
+          return;
+        }
       }
       result.valid = true;
     });
@@ -269,7 +276,12 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       const auto &r = result.r;
       const bool stereo = result.stereo, on_plane = result.on_plane;
       H.middleRows(k, r.size()) = J;
-      z.segment(k, r.size()) = r + J * delta;
+      z.segment(k, r.size()) = result.z;
+      // Reduce thread-local diagnostics in deterministic track order.
+      if (commit && cfg.diagnostic_ledger && std::isfinite(result.gauge_raw)) {
+        if (!std::isfinite(diag_gauge_residual)) diag_gauge_residual=result.gauge_raw;
+        else diag_gauge_residual=std::max(diag_gauge_residual,result.gauge_raw);
+      }
       k += r.size();
       if (stereo)
         st++;
@@ -300,6 +312,8 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     B.middleCols(21, d) =
         qr.matrixQR().topRows(l).triangularView<Eigen::Upper>();
     D y = qr.householderQ().adjoint() * z.head(k);
+    if (commit && cfg.diagnostic_ledger)
+      diag_gauge_post=(B.middleCols(21,gauge_dim)*N).norm();
     M C = base.P * B.transpose(), S = B * C;
     S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
     Eigen::LDLT<M> solve(S);
@@ -324,7 +338,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       return;
     }
     s = base;
-    if (pass) {
+    if (commit) {
       diag_applied = true;
       diag_rows = l;
       diag_nis = final_nis;
@@ -357,11 +371,11 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     }
     // Pass 0 is a nominal linearization point, not a posterior. Its
     // covariance is not used by factor(); keep the original prior.
-    s.correct(delta,pass!=0,cfg.gauge_reset_msckf);
+    s.correct(delta,commit,cfg.gauge_reset_msckf);
   }
   if (cfg.diagnostic_ledger && diag_applied && &s == &prior)
     recordDiagnostic(EventKind::kMsckfFinal, before_fuse, s, 0., diag_nis,
                      diag_innovation, uint32_t(diag_rows),
-                     kDiagnosticFlagAccepted, diag_gauge_residual);
+                     kDiagnosticFlagAccepted, diag_gauge_residual, diag_gauge_post);
 }
 } // namespace raviro

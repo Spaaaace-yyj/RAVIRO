@@ -41,10 +41,11 @@ def stamp(message, frame, t):
 def run_case(node, mode):
     stereo = mode.startswith("stereo")
     yaml_intrinsics = mode.startswith("stereo_yaml")
-    p2 = mode.endswith(("_p2", "_p21", "_p22", "_p23"))
-    p21 = mode.endswith(("_p21", "_p22", "_p23"))
-    p22 = mode.endswith(("_p22", "_p23"))
-    p23 = mode.endswith("_p23")
+    p2 = mode.endswith(("_p2", "_p21", "_p22", "_p23", "_p25"))
+    p21 = mode.endswith(("_p21", "_p22", "_p23", "_p25"))
+    p22 = mode.endswith(("_p22", "_p23", "_p25"))
+    p23 = mode.endswith(("_p23", "_p25"))
+    p25 = mode.endswith("_p25")
     enabled = ("left", "right") if stereo else ("mono", "tof")
     params = {
         "use_sim_time": False, "publish_tf": False, "publish_prediction": False,
@@ -70,6 +71,10 @@ def run_case(node, mode):
                        "vision.rotation_tracking": True,
                        "imu.gyro_bias_guard": True,
                        "imu.init_duration": .5})
+    if p25:
+        params.update({"vision.transported_gauge": True,
+                       "vision.gauge_reset_landmarks": False,
+                       "vision.gauge_reset_msckf": False})
     for label in ("left", "right", "mono", "tof"):
         params["enable." + label] = label in enabled
         params["frames." + label] = "test_" + label
@@ -209,6 +214,9 @@ def run_case(node, mode):
                 if p23:
                     assert any("rotation_tracking=1" in s and "gyro_bias_guard=1" in s
                                for s in status)
+                if p25:
+                    assert any("transported_gauge=1" in s and "fixed_linearization=0" in s
+                               for s in status)
                 if p2:
                     assert len(fast) > 10, "fast prediction never initialized"
                     actual = [(m.header.stamp.sec,m.header.stamp.nanosec) for m in fast]
@@ -249,6 +257,7 @@ if __name__ == "__main__":
         run_case(node, "stereo_yaml_p21")
         run_case(node, "stereo_yaml_p22")
         run_case(node, "stereo_yaml_p23")
+        run_case(node, "stereo_yaml_p25")
         run_case(node, "plane")
     finally:
         node.destroy_node()

@@ -121,13 +121,19 @@ struct Room {
   }
 };
 struct Result { double yaw=0., max_yaw=0., closure=0., rmse=0., ms=0., vision_p95=0., imu_ms=0.; int lost=0,fused=0,n=0, pnp=0, statics=0; };
-Result replay(bool p23) {
+Result replay(bool p23,int p25_mode=0) {
   Config c;
   c.hybrid_imu=true;c.persistent_vision=true;c.visual_innovation_gate=true;
   c.camera_enabled[2]=false;c.tof_enabled=false;c.features=90;c.window=10;
   c.landmarks_per_camera=18;c.gauge_consistency=true;c.visual_gyro_bias_gain=1.;
   c.rotation_tracking=c.gyro_bias_guard=p23;c.init_duration=p23?1.:.15;
   c.gyro_bias_static_sigma=.1;
+  if (p25_mode) {
+    c.gauge_reset_landmarks=false;
+    c.transported_gauge=p25_mode>=2;
+    c.gauge_reset_msckf=!c.transported_gauge;
+    c.fixed_linearization=p25_mode==3;
+  }
   Estimator e(c);
   R camR;camR<<0,0,1,-1,0,0,0,-1,0;
   for(int i=0;i<2;++i) {
@@ -170,14 +176,19 @@ Result replay(bool p23) {
   std::sort(vision_ms.begin(),vision_ms.end());
   res.vision_p95=vision_ms[size_t(.95*(vision_ms.size()-1))];
   psd(e.output);
-  std::cout<<"P23 room guard="<<p23<<" yaw_deg="<<res.yaw<<" max_yaw="<<res.max_yaw
+  std::cout<<"P23 room p25_mode="<<p25_mode<<" guard="<<p23<<" yaw_deg="<<res.yaw<<" max_yaw="<<res.max_yaw
            <<" closure_m="<<res.closure<<" rmse_m="<<res.rmse<<" lost="<<res.lost
            <<" fused="<<res.fused<<" wall_ms="<<res.ms<<" vision_p95_ms="<<res.vision_p95
            <<" pnp="<<res.pnp<<" zero_rate_updates="<<res.statics<<" imu_total_ms="<<res.imu_ms<<std::endl;
   check(e.scale&&res.fused>200&&res.lost==0&&res.rmse<.5&&res.max_yaw<12.,
         "forward-room tracking and bounded yaw");
-  if(p23)check(res.pnp>100&&res.statics>0&&res.max_yaw<3.,"exercise rotation geometry and stationary update with bounded yaw");
+  if(p23&&!p25_mode)check(res.pnp>100&&res.statics>0&&res.max_yaw<3.,"exercise rotation geometry and stationary update with bounded yaw");
   return res;
 }
 }
-int main() {cv::setNumThreads(1);guard_test();replay(false);replay(true);}
+int main(int argc,char **argv) {
+  cv::setNumThreads(1);
+  if (argc==2 && std::string(argv[1])=="--p25") {
+    replay(true,1);replay(true,2);replay(true,3);
+  } else {guard_test();replay(false);replay(true);}
+}
