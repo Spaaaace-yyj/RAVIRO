@@ -2,6 +2,15 @@
 
 更新：2026-12-23（北京时间）。适用对象：接手开发的 DeepSeek/其他 AI、实测负责人杨昱杰，以及回归审查的 ChatGPT。**先读本文件、[AGENTS.md](../AGENTS.md)、[ALGORITHM.md](../ALGORITHM.md)、[TESTS.md](../TESTS.md)，再改代码。**
 
+
+## 最新接手入口（2026-12-24，优先于历史 P23/P24 计划）
+
+- ChatGPT P25-A 新候选：`p25a-transported-gauge`；父版本 DeepSeek P24-D `5e6c8d35af0690f6ef762bc9fd7e55eef24434e5`。不覆盖 main、P23、DeepSeek D/E/F。
+- [独立复核、实现和实验矩阵](reviews/P25A_20261224.md) 为当前入口；P24-D 审查保留不变。P24-E/F 的降权和过滤不自动集成。
+- 先用相同原始数据进行 P24-D、P25-A（2轮）、P25-A（单轮消融）、新外参 VINS 1× 对照。每项至少 3 次，记录版本/参数/有效处理帧数/LEDGER，未提供图像的输出包不能重跑滤波器。
+- P25-A 实现 transported OC；不是完整 OpenVINS FEJ。若先验一致了但闭合仍差，下一步检查真实视觉相对旋转、三角化与低视差、标定/时序、成熟路标条件数与年龄构成，必要时考虑 anchored inverse-depth 或一致的 FEJ clone/SLAM 结构；不要以年龄裁剪或缩小增益替代根因。
+- 下视/ToF 后续专项：单一平面距离只观法向高度及可见姿态，并不能约束平面内全局 XY 与 yaw；下视图像的时间匹配与深度/多帧三角化可约束相对 XY。若引入 bounded fixed-lag 因子图，应使用原始 range 因子与协方差、多区几何/鲁棒数据关联并避免与 EKF 重复融合。不在本轮实现。
+
 ## 1. 项目目标、范围和接手状态
 
 RAVIRO 是 C++17 / ROS 2 Humble 的轻量联合状态多传感器里程计，最终面向 Radxa A7Z (ARM64) 无人机；目标是相对定位精度至少达到、争取超过 VINS-Fusion，同时在某一健康传感器短时失效、运动剧烈或 IMU 削顶时有界退化、尽快恢复，不把不可信估计传给飞控。还需为规划保留 CPU、内存和调度余量。**目前这些是目标，不是已验收的能力。**

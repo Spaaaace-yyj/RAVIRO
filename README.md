@@ -8,7 +8,23 @@ Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C
 - [测试条件、实测误差和限制](TESTS.md)
 - [仿真接口与传感器布局](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/blob/b1201b22187ac33f42a978eaba3714e63b17e3ca/src/drone_sim/docs/SENSOR_RIG.md)
 
-## 当前开发状态（2026-12-23）
+## 当前开发状态（2026-12-24）
+
+**P25-A 独立候选：优先真实相对 yaw 和位置的一致性。** 以 DeepSeek P24-D 为父版本，参考 [OpenVINS FEJ](https://docs.openvins.com/fej.html) 实现 transported gauge OC（不是完整 FEJ 移植）。保留四个不可观方向，使用与协方差相同的传播、增广、边缘化、重置变换；视觉因子在 prior 坐标内约束实际使用的雅可比。保留视觉修正和在线 gyro bias，不把 yaw 锁死。暂不启用 ToF 和下视。参见 [P25-A 独立审查与实验方案](docs/reviews/P25A_20261224.md)。
+
+候选参数文件（仅离线/拆桨测试，同包跑至少三次）：
+
+```bash
+ros2 run raviro raviro_node --ros-args \
+  --params-file "$(ros2 pkg prefix --share raviro)/config/rm_flying_robot_p25a.yaml" \
+  -p diagnostics.ledger_path:=/tmp/p25a.bin
+```
+
+- 本分支的 `rm_flying_robot_p23.yaml` 是 P24-D 实机对照配置（不是冻结 P23）；P25-A 可选 `-p vision.fixed_linearization:=true` 做单次线性化性能消融，不默认启用。
+- P25-A 未完成原始图像包实测及 A7Z 规划共载验收，不能宣称超过 VINS-Fusion 或可安全飞行；固定测试窗和原标定。
+- 完整历史基线如下，不覆盖。
+
+### P23 冻结交接历史（2026-12-23）
 
 **P2.3 是冻结实验基线，不是合格飞控定位版本。** 最新同包实测：其 Z 轴陀螺零偏下限由 P2.2 -0.01365 改善至 -0.00144 rad/s；将日志在线零偏代回原始 IMU 独立积分，第二圈 yaw 闭合差由 20.18° 降到 1.87°，但完整里程计第二圈 yaw 仍为 20.04°、三维闭合仍1.661m，视觉姿态修正通道需进一步审计。实际视觉约15.21Hz、双目跳过38.64%，未达到 A7Z 性能指标。
 

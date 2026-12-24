@@ -1,5 +1,16 @@
 # RAVIRO v0.1 实现说明
 
+## P25-A：沿误差坐标一致输运不可观方向（候选，2026-12-24）
+
+参考 [OpenVINS FEJ](https://docs.openvins.com/fej.html)、[analytic propagation](https://docs.openvins.com/propagation_analytical.html)、[MSCKF nullspace projection](https://docs.openvins.com/update-null.html)。OpenVINS FEJ 在指定的 first-estimate 线性化点形成一致的状态转移/观测雅可比；RAVIRO 的右扰动、健康 IMU 随机输入替代、21 维运动状态和持久世界路标不同，**本实现不是完整 FEJ，更不是复制 OpenVINS 源码**。
+
+本地重力对齐 VIO 在没有先验地图等外部观测时，对整个状态的三维平移和绕重力轴旋转不敏感。令不可观基 N 为联合误差坐标下的 n×4 矩阵。初始化由物理 gauge 生成一次，沿实际线性化状态变换输运：传播 N←FN；随机输入替换用与协方差相同的 J；clone 插入复制姿态行；路标条件增广追加 WN；状态边缘化删除对应行；SO(3) 右扰动重置使用实际 Jr；冲击状态增广初始独立误差行置零。临时迭代线性化不改变基准 N，最终后验只做实际 reset，不再做额外的 covariance-only rank-four 修正。
+
+MSCKF 仍先逐轨迹消去路标，第二轮雅可比映回原 prior 坐标并以原始导数构造线性化残差。对实际观测支持内的 N_s 做带列主元 QR 得正交 Q，H←H−HQQᵀ；完全未观测的列保持零。第一轮门控和最终压缩观测使用同一约束；成熟路标增广的余空间因子及后续像素观测同样在当前协方差坐标投影。路标增广 W 不人为修改，N_new=W N。账本 v3 保存投影前及实际最终压缩/增广后的 ||HN||，而非只记录当前几何线性化处的数值；轨迹构造并行，诊断最大值串行归约避免数据竞争。
+
+这一机制保持所选择的线性不可观子空间，并不证明非线性全局一致性或消除所有真实测量噪声、时序和几何误差。相对 yaw、速度、深度仍从原始图像与 IMU 估计。运行时开关 `vision.transported_gauge` 默认 false；候选要求 hybrid IMU、persistent stereo、gauge consistency/projection 且 ToF 关闭。ToF 平面新建/重置尚未适配，禁止在 P25-A 中混入。可独立消融 `vision.fixed_linearization`（单轮观测，默认 false）；不使用 P24-F robust S scaling 或年龄门控。详见 [审查](docs/reviews/P25A_20261224.md)。
+
+
 ## 当前 P2.3 实现增量与已知问题（2026-12-23）
 
 本文后半保留 v0.1 基础设计/历史未实现方案。以下为 P2.3 实机配置相对早期方案的关键变化，冲突处以此段和源码为准。当前冻结提交 `b677414ef8d332b47f55cd27ce57b0544bcf63d5`，实测新基线及后续实施顺序见 [交接文档](docs/DEVELOPMENT_HANDOFF.md)。
