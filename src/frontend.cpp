@@ -338,6 +338,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
                                  !usable[0].empty() && !usable[2].empty();
   if (parallel_tracking)
     parallelFor(2, cfg.vision_threads, [&](int job) { track(job * 2); });
+  std::vector<uint64_t> promoted;
   for (int i = 0; i < 3; i++) {
     auto &f = front[i];
     if (!usable[i].empty())
@@ -347,7 +348,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
     // Right-eye observations from stereo cannot also be consumed as separate
     // tracks. Flush right-only tracks when valid stereo matching resumes.
     bool stereo = stats.features[1] > 0;
-    if (i == 1 && stereo) {
+    if (i == 1 && stereo && !cfg.right_maps) {
       for (auto &tr : f.tracks)
         done.push_back(std::move(tr));
       f.tracks.clear();
@@ -391,6 +392,10 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         stats.features[it->camera]++;
     if (fuse_now) for (auto it = f.tracks.begin(); it != f.tracks.end();) {
       const bool mapped = prior.landmarkIndex(it->id) >= 0;
+      if (mapped && cfg.batch_landmark_updates) {
+        ++it;
+        continue;
+      }
       if (mapped) {
         // Current observation only: old samples were consumed at promotion or
         // previous map updates, and must never enter the structureless factor.
@@ -419,6 +424,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         // For low parallax, try to mature the live track with old+new views.
         // Dropped pixels are not fused, and no map measurements are reused.
         if (time - it->front().t >= .20 && mapUpdate(*it, true)) {
+          promoted.push_back(it->id);
           it->erase(it->begin(),
                     std::find_if(it->begin(), it->end(),
                                  [&](const Sample &u) { return u.t == time; }));
@@ -440,6 +446,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         // A mature, live track becomes a correlated landmark instead of
         // being discarded. No old pixels may be fused again.
         if (mapUpdate(*it, true)) {
+          promoted.push_back(it->id);
           it->erase(it->begin(),
                     std::find_if(it->begin(), it->end(),
                                  [&](const Sample &u) { return u.t == time; }));
@@ -463,6 +470,8 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
     output = prior;
     return;
   }
+  if (cfg.batch_landmark_updates)
+    observeLandmarksBatch(promoted);
   phase = Clock::now();
   if (!pending_done.empty()) {
     done.insert(done.end(), std::make_move_iterator(pending_done.begin()),

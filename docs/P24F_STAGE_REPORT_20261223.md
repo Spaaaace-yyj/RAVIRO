@@ -5,7 +5,8 @@
 
 ## 结论先行
 
-- **阶段航向目标仍不稳定**：三次预清理 A7Z 回放（`FinalR1/R2/R3`）第二圈 `[114,120]s` yaw 为 6.512/7.234/6.663°，最终 `[132,136]s` 为 6.406/7.476/6.914°，均 ≤7.5°；清理后源码重建的 `FinalR4_clean_robust025` 为第二圈 8.559°/最终 8.106°，未通过阶段 yaw 门槛。新增的前端/确定性实验没有稳定通过，**不能宣称阶段目标可复现达到**。
+- **V23–V26 阶段进展（全帧确定性）**：新增 landmark age guard 后，V25（`min_age=0.7`、`fusion_stride=2`、`ratio=0.15`）第二圈/最终 yaw 6.278/6.083°，MSCKF 世界-Z 0.948°，第二圈/最终三维 1.156/1.209 m、水平 0.549/0.685 m；V23/V24/V26 的 yaw 也约 6.1–6.4°、MSCKF 1.7–2.39°。**阶段 yaw 与 MSCKF 在全帧单次回放上首次同时进入门槛**，VINS gap 约 9.0°；但三维位置未优于 V14/V24，且 real-time 多次重复尚待补齐，不能宣称全部阶段/正式指标同时满足。
+- **（V1–R4 历史）阶段航向目标仍不稳定**：三次预清理 A7Z 回放（`FinalR1/R2/R3`）第二圈 `[114,120]s` yaw 为 6.512/7.234/6.663°，最终 `[132,136]s` 为 6.406/7.476/6.914°，均 ≤7.5°；清理后源码重建的 `FinalR4_clean_robust025` 为第二圈 8.559°/最终 8.106°，未通过阶段 yaw 门槛。新增的前端/确定性实验没有稳定通过，**不能宣称阶段目标可复现达到**。
 - **新增实验的最好结果仍不构成正式候选**：`FinalV2_raw_robust025`（原始图 LK）最终 yaw 5.351°、第二圈 4.988°，但同配置重复 `FinalV5_raw_robust025_rep` 最终 10.457°/第二圈 10.275°；真正生效的 `FinalV3_min30_rect` 为 6.563°/6.433°，但出现 61 帧 LOST；`FinalV6b_raw_det`/`FinalV7_raw_slow_rep` 的确定性参数重复为 5.509°/6.141° 和 7.638°/7.509°。**阶段通过次数不足以形成可复现结论。**
 - **正式目标未达到**：正式要求第二圈与最终 yaw ≤3°（争取 ≤1°）；当前可复现最好仍为 5–8°。第二圈/最终三维位置仍约 1.0–1.5 m（正式 ≤0.8 m），水平位置部分回放约 0.2–0.5 m（正式 ≤0.5 m）。**不能宣称正式达标。**
 - **关键根因证据更新**：静态 RAVIRO 前端模型不能解释 +4–5°；R0 ≈ 0.46°、镜头 D 只造成约 0.2–3.6 px 像素差，且原始/校正图 epipolar 检查表明校正方向正确。R4/R1 的 landmark-observe yaw 差异局部集中在“稀疏地图 `map_count≤15` + 同帧 promote + 快速旋转”区间；两者 observe 时间戳 Jaccard 仅 0.446，说明负载相关的帧历史会改变轨迹。
@@ -50,6 +51,23 @@ R1–R4 的 MSCKF/promote/observe 事件 yaw 合计分别为 1.652/+0.521/+1.827
 | FinalV15_rect_slow_sparse2 | V14 + `vision.sparse_observe_sigma_scale=2.0`、`sparse_observe_map_threshold=16` | 12.526 / 12.948° | 0.633/0.814 · 1.173/1.278 | 2.275 / 0.608 / 6.959° | 全帧；无 LOST；稀疏 observe 膨胀反而恶化 |
 | FinalV16_rect_slow_stride2 | V14 + `vision.fusion_stride=2`（跟踪每帧、因子隔帧） | 9.144 / 9.514° | 0.371/0.504 · 1.185/1.217 | 2.058 / 0.565 / 3.778° | 全帧跟踪、`visual_skipped=0`；NIS 中位 17.5；仍未达阶段 yaw |
 
+## V17–V26：路标年龄诊断、age guard 与批次实验（新增）
+
+- **v2 诊断账本**（`kDiagnosticVersion=2`，记录 640 B）：追加 `landmark_index/track_id/depth/depth_sigma/track_age/camera`，保留 v1 字段偏移；解析器同时支持 v1/v2。V22 默认配置（`min_age=0`）全帧最终 yaw 9.311°、第二圈 9.715°，observe 事件 yaw +3.890°，与 V14 同量级，确认新增字段不改估计。
+- **年龄分解（V22，左目）**：observe 对世界 yaw 的贡献按路标 promotion 后年龄分组：0–0.1 s −0.534°、0.1–0.5 s **+3.379°**、0.5–1.5 s +0.575°、1.5–3 s −0.390°、>3 s +0.838°；更细分 0.1–0.2/0.2–0.3/0.3–0.4/0.4–0.5/0.5–0.7 s 分别为 +0.688/+0.868/+0.689/+1.134/+1.173°。**主要正向偏差集中在 promotion 后 0.1–0.5 s（并延续到 0.7 s），不是静态 R0 或全程均匀增益。**
+- **V17/V18 right-map/dual map**：独立右目地图使 A7Z 过半速回放处理不过载；V17 `visual_skipped=1410`、V18 队列积压 8 s/overflow 102，**均判无效，未用于结论**；V19 joint batch landmark update CPU 正常（`late=0`、`visual_skipped=20`）但最终 yaw 13.341°、observe +7.307°、批次 NIS 中位 19.23（52 行），**批次合并假设被否定**。
+- **pixel_sigma 再校准方向**：V20 `pixel_sigma=2.0` 最终 15.448°、observe +9.124°；V21 `pixel_sigma=0.65` 最终 13.180°、observe +5.699°；均差于 V14 的 1.3（9.912°）。提高/降低全局 sigma 都不修复，且 observe 的单观测 NIS 中位仅 0.32（2 行），**NIS 校准问题仍独立存在**。
+
+| 实验 | 配置 | 第二圈/最终 yaw | 第二圈/最终 水平·三维 | msckf / promote / observe yaw | 位置/健康 |
+|---|---|---:|---:|---:|---|
+| V23 `minage05` | 全帧 rect，`vision.landmark_min_age=0.5` | 6.235 / 6.364° | 0.405/0.575 · 1.106/1.158 | 2.359 / 0.455 / 0.520° | `visual_skipped=32`；无 LOST |
+| V24 `minage05_stride2` | 再加 `fusion_stride=2` | 6.320 / 6.190° | 0.248/0.388 · 1.023/1.033 | 2.385 / 0.894 / 0.472° | `visual_skipped=0`；位置最好 |
+| V25 `minage07_stride2_ratio15` | 再改 `min_age=0.7`、`ratio=0.15` | 6.278 / 6.083° | 0.549/0.685 · 1.156/1.209 | 0.948 / 0.962 / 0.896° | `visual_skipped=0`；MSCKF 达标、位置回退 |
+| V26 `minage07_stride2_ratio20` | 同 V25，`ratio=0.20` | 6.442 / 6.391° | 0.503/0.634 · 1.172/1.227 | 1.733 / 0.264 / 1.252° | `visual_skipped=0`；MSCKF 达标 |
+
+- 所有 V23–V26 均无 LOST；V25/V26 无视觉跳过。V25 的在线 gyro-only 最终 yaw 约 2.385°，说明 age guard 已将 **observe** 从约 +3.9° 压到 +0.9°，余下仍主要来自 MSCKF/IMU 耦合；V25 的 MSCKF 增益随 ratio 0.15 显著下降，但位置三维反而从 V24 的 1.03 m 升到 1.21 m，**formal 的 ≤0.8 m 未达到，也不能把 ratio 当作真实 NIS 校准**。
+- V23–V26 仍是全帧 0.5×、`reorder_ms=80` 的确定性诊断；V25 的 `vision.landmark_min_age=0.7` 是延迟使用年轻路标的观测，不改状态硬锁、不做假观测。后续 real-time 1× 重复（R5 起）必须单独确认 queue/stale 行为。
+
 无效/负向控制，不能当作算法候选：
 
 - `FinalV8_raw_slow`（bag 半速 0.5×）：`visual_skipped=0` 但 `late=5630+`、LOST 1107、DEGRADED 5240；时间/到达语义被破坏，结果不用于算法判断。
@@ -77,6 +95,11 @@ R1–R4 的 MSCKF/promote/observe 事件 yaw 合计分别为 1.652/+0.521/+1.827
 4. `src/raviro.hpp` / `src/motion.cpp` / `src/node.cpp` / `src/landmarks.cpp`（本轮新增，默认关闭）：`vision.sparse_observe_sigma_scale`（1..5，默认 1.0）与 `vision.sparse_observe_map_threshold`（0..20，默认 0）；当活地图小于阈值时膨胀 observe sigma，不硬拒绝观测。V15 说明该假设无效。
 5. `src/raviro.hpp` / `src/motion.cpp` / `src/node.cpp` / `src/frontend.cpp`（本轮新增，默认关闭）：`vision.fusion_stride`（1..4，默认 1）。跟踪每帧、每第 N 帧执行 landmark/MSCKF 因子；未选帧仍推进/克隆、不丢图像，已完成但未融合的 track 存在 `pending_done`。V16 为 stride=2，消除了丢帧但 yaw 仍 9.51°。
 6. `tests/p24f.cpp` 现有 9 项 CTest；本地 `/tmp/raviro_audit` 9/9 通过；A7Z 已部署并重建 raw/min/stride/sparse/fusion_stride 相关源码。所有 A7Z 实验使用同一 `p23` 配置加上表内覆盖。
+
+7. `src/raviro.hpp` / `src/node.cpp` / `src/frontend.cpp`：可选 `vision.right_maps`（默认 false，独立右目路标）与 `vision.batch_landmark_updates`（默认 false，单帧联合 landmark observe）。V17/V18 过载无效；V19 batch 变差，均不作候选。
+8. `src/diagnostics.hpp` / `src/diagnostics.cpp` / `src/landmarks.cpp` / `tools/analyze_p24_events.py`：v2 账本追加 landmark/camera/depth/depth_sigma/age；V22 用于年龄分解。
+9. `src/raviro.hpp` / `src/node.cpp` / `src/landmarks.cpp`：`Landmark.t` 记录 promotion 时间；可选 `vision.landmark_min_age`（默认 0，秒），只延迟年轻路标的 map observe，不锁状态、不伪造观测；V23–V26 使用 0.5/0.7。
+10. 新实验均默认关闭；P2.3 基线未改。本地 `/tmp/raviro_audit` 9/9 CTest 通过；A7Z 已重建 v2 账本/age guard/right-map/batch 源码。
 
 ## 失败与排除实验（不得当作未尝试的新方案）
 

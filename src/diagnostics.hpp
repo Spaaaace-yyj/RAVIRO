@@ -55,8 +55,17 @@ struct DiagnosticEvent {
   double ba_before[3] = {0, 0, 0};
   double ba_after[3] = {0, 0, 0};
   double P_diag[21] = {};
+  // v2 context: available only for landmark events. Appending keeps all v1
+  // field offsets stable so the Python reader can decode both versions.
+  uint32_t landmark_index = 0;
+  uint32_t track_id = 0;
+  float depth = std::numeric_limits<float>::quiet_NaN();
+  float depth_sigma = std::numeric_limits<float>::quiet_NaN();
+  float track_age = 0.f;
+  uint8_t camera = 255;
+  uint8_t reserved2[3] = {0, 0, 0};
 };
-static_assert(sizeof(DiagnosticEvent) == 616,
+static_assert(sizeof(DiagnosticEvent) == 640,
               "DiagnosticEvent layout must match tools/analyze_p24_events.py");
 constexpr uint32_t kDiagnosticFlagAccepted = 1u << 0;
 constexpr uint32_t kDiagnosticFlagFinal = 1u << 1;
@@ -66,7 +75,7 @@ struct DiagnosticFileHeader {
   uint32_t record_size;
 };
 constexpr uint64_t kDiagnosticMagic = 0x50495641524f5032ULL; // "2PROVAP"
-constexpr uint32_t kDiagnosticVersion = 1;
+constexpr uint32_t kDiagnosticVersion = 2;
 static_assert(sizeof(DiagnosticFileHeader) == 16,
               "DiagnosticFileHeader must match the Python ledger reader");
 class DiagnosticLedger {

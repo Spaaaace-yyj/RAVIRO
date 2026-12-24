@@ -288,6 +288,63 @@ LandmarkResult runLandmark(double promote_err_deg, double cov,
   return res;
 }
 
+
+// 9) Minimum landmark age: a freshly promoted landmark is not observed
+//    before its configured age, but is observed once mature.
+void test_landmark_age_guard() {
+  Estimator e(landmarkConfig());
+  e.cfg.landmark_min_age = 0.5;
+  e.cam[0] = makeCamera(0);
+  e.cam[1] = makeCamera(1);
+  e.ready = true;
+  e.scale = true;
+  e.t = 0.2;
+  e.prior.input_mask = 63;
+  e.prior.x.rot = truthLandmark(0.1).rot;
+  e.prior.x.p = truthLandmark(0.1).p;
+  e.prior.clone(0.1);
+  e.prior.x.rot = truthLandmark(0.2).rot;
+  e.prior.x.p = truthLandmark(0.2).p;
+  e.prior.clone(0.2);
+  const Pose p2 = truthLandmark(0.2);
+  const V X = p2.p + p2.rot * (e.cam[0].rot * V(0.2, 0.1, 2.0));
+  Track tr;
+  tr.id = 201;
+  for (double tt : {0.1, 0.2})
+    for (int cam = 0; cam < 2; ++cam)
+      tr.push_back(sampleAt(e, X, tt, cam));
+  check(P24ETestAccess::promote(e, tr), "age: promotion must succeed");
+  check(e.prior.landmarks.size() == 1, "age: one landmark after promotion");
+
+  e.t = 0.3;
+  e.prior.x.rot = truthLandmark(0.3).rot;
+  e.prior.x.p = truthLandmark(0.3).p;
+  e.prior.clone(0.3);
+  Track young;
+  young.id = tr.id;
+  young.push_back(sampleAt(e, X, 0.3, 0, 0.f, 0.f));
+  check(P24ETestAccess::observe(e, young), "age: young observation must be deferred");
+  check(e.stats.visual_map == 0, "age: young landmark must not update state");
+
+  e.t = 0.8;
+  e.prior.x.rot = truthLandmark(0.8).rot;
+  e.prior.x.p = truthLandmark(0.8).p;
+  e.prior.clone(0.8);
+  Track old;
+  old.id = tr.id;
+  old.push_back(sampleAt(e, X, 0.8, 0, 0.f, 0.f));
+  check(P24ETestAccess::observe(e, old), "age: mature observation must be accepted");
+  check(e.stats.visual_map == 1, "age: mature landmark must update state");
+  std::vector<DiagnosticEvent> ev;
+  e.diagnostics.drain(ev);
+  int observes = 0;
+  for (const auto &x : ev)
+    if (x.kind == static_cast<uint8_t>(EventKind::kLandmarkObserve))
+      ++observes;
+  check(observes == 1, "age: exactly one observe event after maturity");
+  check(e.prior.P.allFinite(), "age: P must stay finite");
+}
+
 // 1) Direct MSCKF known relative yaw; pure rotation and translation geometry.
 void test_msckf_known_yaw() {
   const auto pure = runMSCKF(true, 3., 0., 0.05, false, 0.);
@@ -498,6 +555,7 @@ int main() {
     test_yaw_detector_sensitivity();
     test_msckf_principal_point_bias();
     test_pixel_map_roundtrip();
+    test_landmark_age_guard();
     std::cout << "P24-F observability tests passed\n";
     return 0;
   } catch (const std::exception &ex) {

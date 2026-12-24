@@ -1009,6 +1009,10 @@ public:
     cfg.min_feature_distance = startupParam(
         "vision.min_feature_distance", cfg.min_feature_distance);
     cfg.raw_tracking = startupParam("vision.raw_tracking", false);
+    cfg.right_maps = startupParam("vision.right_maps", false);
+    cfg.batch_landmark_updates =
+        startupParam("vision.batch_landmark_updates", false);
+    cfg.landmark_min_age = startupParam("vision.landmark_min_age", 0.0);
     cfg.sparse_observe_sigma_scale =
         startupParam("vision.sparse_observe_sigma_scale", 1.0);
     cfg.sparse_observe_map_threshold =

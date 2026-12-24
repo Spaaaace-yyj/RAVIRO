@@ -13,7 +13,9 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
-FMT = '<QQq' + 'd' * 6 + 'I' * 5 + 'B' * 4 + 'd' * 44 + 'd' * 21
+FMT_V1 = '<QQq' + 'd' * 6 + 'I' * 5 + 'B' * 4 + 'd' * 44 + 'd' * 21
+FMT_V2 = FMT_V1 + 'IIfffBBBB'
+FMT = FMT_V2
 HEADER_FMT = '<QII'
 KINDS = {0: 'unknown', 1: 'initialize', 2: 'propagate', 3: 'imu_input',
          4: 'landmark_promote', 5: 'landmark_observe', 6: 'msckf_final',
@@ -40,13 +42,14 @@ def load_events(path):
     if len(raw) < 16:
         raise ValueError('ledger too short')
     magic, version, record_size = struct.unpack_from(HEADER_FMT, raw, 0)
-    if magic != 0x50495641524f5032 or version != 1:
+    if magic != 0x50495641524f5032 or version not in (1, 2):
         raise ValueError('bad ledger header')
-    if record_size != struct.calcsize(FMT):
-        raise ValueError(f'record size {record_size} != {struct.calcsize(FMT)}')
+    fmt = FMT_V1 if version == 1 else FMT_V2
+    if record_size != struct.calcsize(fmt):
+        raise ValueError(f'record size {record_size} != {struct.calcsize(fmt)}')
     events = []
     for off in range(16, len(raw) - record_size + 1, record_size):
-        v = struct.unpack_from(FMT, raw, off)
+        v = struct.unpack_from(fmt, raw, off)
         e = {
             'seq': v[0], 'frame_seq': v[1], 'stamp_ns': v[2], 't': v[3],
             'dt': v[4], 'nis': v[5], 'innovation': v[6],
@@ -62,7 +65,19 @@ def load_events(path):
             'bg_before': np.array(v[50:53]), 'bg_after': np.array(v[53:56]),
             'ba_before': np.array(v[56:59]), 'ba_after': np.array(v[59:62]),
             'P_diag': np.array(v[62:83]),
+            'version': version,
         }
+        if version == 2:
+            e.update({
+                'landmark_index': v[83], 'track_id': v[84],
+                'depth': v[85], 'depth_sigma': v[86], 'track_age': v[87],
+                'camera': v[88],
+            })
+        else:
+            e.update({
+                'landmark_index': 0, 'track_id': 0, 'depth': float('nan'),
+                'depth_sigma': float('nan'), 'track_age': 0.0, 'camera': 255,
+            })
         e['kind_name'] = KINDS.get(e['kind'], f'unknown_{e["kind"]}')
         events.append(e)
     return events

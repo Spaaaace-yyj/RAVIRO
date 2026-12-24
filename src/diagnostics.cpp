@@ -33,7 +33,11 @@ void Estimator::setDiagnosticContext(int64_t stamp_ns, uint32_t reset_id) {
 void Estimator::recordDiagnostic(EventKind kind, const State &before,
                                  const Estimate &after, double dt, double nis,
                                  double innovation, uint32_t h_rows,
-                                 uint32_t flags, double gauge_residual) {
+                                 uint32_t flags, double gauge_residual,
+                                 int landmark_camera, double landmark_depth,
+                                 double landmark_depth_sigma,
+                                 double landmark_age, uint32_t landmark_index,
+                                 uint64_t landmark_track_id) {
   if (!diagnostics.enabled())
     return;
   if ((kind == EventKind::kPropagate || kind == EventKind::kImuInput) &&
@@ -54,6 +58,12 @@ void Estimator::recordDiagnostic(EventKind kind, const State &before,
   e.flags = flags;
   e.kind = static_cast<uint8_t>(kind);
   e.input_mask = static_cast<uint8_t>(after.input_mask);
+  e.landmark_index = landmark_index;
+  e.track_id = uint32_t(landmark_track_id);
+  e.depth = float(landmark_depth);
+  e.depth_sigma = float(landmark_depth_sigma);
+  e.track_age = float(landmark_age);
+  e.camera = landmark_camera >= 0 ? uint8_t(landmark_camera) : uint8_t(255);
   storeState(before, e, false);
   storeState(after.x, e, true);
   if (after.P.rows() >= 21) {

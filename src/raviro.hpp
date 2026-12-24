@@ -45,6 +45,17 @@ struct Config {
   // default; requires YAML intrinsics and does not change factor semantics.
   bool raw_tracking = false;
   std::array<PixelMap, 3> raw_maps;
+  // Optional independent right-camera landmark maps. Normally right tracks
+  // are transient stereo donors and all landmarks are left-anchored; mapping
+  // both cameras is a diagnostic/ablation for camera-specific yaw bias.
+  bool right_maps = false;
+  // Optional single joint update for all current landmark observations in a
+  // frame instead of one sequential EKF update per camera sample. Off by
+  // default; intended to test whether sequential map updates bias yaw/NIS.
+  bool batch_landmark_updates = false;
+  // Optional guard time after landmark promotion before its map observation
+  // factors are applied. Zero preserves the P2.3 default.
+  double landmark_min_age = 0.0;
   // Optional covariance inflation for landmark observations while the live
   // map is sparse. Off by default; this is a diagnostic experiment, not a
   // hard observation lock.
@@ -137,6 +148,7 @@ struct Landmark {
   uint64_t id;
   V p;
   int camera;
+  double t = 0.;  // promotion time for age diagnostics/guards
 };
 struct Estimate {
   State x;
@@ -261,7 +273,14 @@ struct Estimator {
                         uint32_t h_rows = 0,
                         uint32_t flags = kDiagnosticFlagAccepted,
                         double gauge_residual =
-                            std::numeric_limits<double>::quiet_NaN());
+                            std::numeric_limits<double>::quiet_NaN(),
+                        int landmark_camera = -1, double landmark_depth =
+                            std::numeric_limits<double>::quiet_NaN(),
+                        double landmark_depth_sigma =
+                            std::numeric_limits<double>::quiet_NaN(),
+                        double landmark_age = 0.,
+                        uint32_t landmark_index = 0,
+                        uint64_t landmark_track_id = 0);
 
   void range(double, const cv::Mat &);
   void images(double, const std::array<cv::Mat, 3> &);
@@ -285,6 +304,7 @@ private:
   void fuse(Estimate &, const std::vector<Track> &, bool);
   bool promote(const Track &);
   bool observeLandmark(const Track &);
+  void observeLandmarksBatch(const std::vector<uint64_t> &skip);
   void pruneLandmarks();
 };
 R skew(const V &);

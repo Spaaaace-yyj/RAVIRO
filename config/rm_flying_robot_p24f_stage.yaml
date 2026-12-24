@@ -134,7 +134,9 @@ raviro:
     vision:
       persistent_updates: true  # 实验：不反复拟合活动轨迹
       msckf_final_robust: true   # 最终 MSCKF 批次 NIS 超限时按因子缩放 S
-      msckf_final_nis_ratio: 0.25 # 阶段候选阈值：0.25*h_rows
+      msckf_final_nis_ratio: 0.15 # 全帧阶段候选；不是 NIS 统计校准
+      landmark_min_age: 0.7     # 年轻路标延迟用于 map observe；V23–V26 证据
+      fusion_stride: 2          # 每帧跟踪，每 2 帧执行 landmark/MSCKF 因子
       innovation_gate: true
       rotation_tracking: true   # 双目 PnP 旋转一致性检查（保留 P2.2 LK）
       gauge_consistency: true   # 约束迭代 Jacobian 与误差重置的全局平移/航向不可观方向
