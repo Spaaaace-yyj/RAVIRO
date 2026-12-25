@@ -513,6 +513,12 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
         cfg.track_update_sec >= .06 && cfg.track_update_sec <= .32 &&
         cfg.max_factor_tracks >= 10 && cfg.max_factor_tracks <= 500 &&
+        (cfg.mono_features == -1 || (cfg.mono_features >= 10 && cfg.mono_features <= 500)) &&
+        cfg.mono_landmarks >= -1 && cfg.mono_landmarks <= 20 &&
+        cfg.mono_factor_reserve >= 0 && cfg.mono_factor_reserve < cfg.max_factor_tracks &&
+        (cfg.mono_track_update_sec == -1. || (cfg.mono_track_update_sec >= .06 && cfg.mono_track_update_sec <= .27)) &&
+        cfg.vision_threads >= 1 && cfg.vision_threads <= 8 &&
+        cfg.refill_ratio >= .5 && cfg.refill_ratio <= 1. &&
         cfg.diagnostic_capacity >= 64 && cfg.diagnostic_capacity <= 1000000))
     throw std::invalid_argument("invalid estimator configuration");
   if (std::none_of(cfg.camera_enabled.begin(), cfg.camera_enabled.end(),

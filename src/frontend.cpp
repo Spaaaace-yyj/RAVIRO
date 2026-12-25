@@ -18,7 +18,7 @@ static std::vector<cv::Mat> pyramid(const cv::Mat &img) {
                              cv::BORDER_REFLECT_101, cv::BORDER_CONSTANT, false);
   return out;
 }
-static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
+static std::vector<uchar> flowSerial(const std::vector<cv::Mat> &a,
                                const std::vector<cv::Mat> &b,
                                const Points &p, Points &q, const Points *seed = nullptr) {
   Points back;
@@ -38,6 +38,28 @@ static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
             err[i] < 24 && q[i].x >= 4 && q[i].y >= 4 && q[i].x < b[0].cols - 4 &&
             q[i].y < b[0].rows - 4;
   return ok;
+}
+// LK operates independently per point. Each lane owns its output and reads
+// immutable pyramids. Preserve original point order and the original forward/
+// backward tests; no shallower pyramid, no changed matching thresholds.
+static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
+                               const std::vector<cv::Mat> &b,
+                               const Points &p, Points &q, const Points *seed,
+                               int threads) {
+  const int jobs = std::min(threads, std::max(1, int(p.size()/32)));
+  if (jobs == 1) return flowSerial(a,b,p,q,seed);
+  q.resize(p.size());
+  std::vector<uchar> valid(p.size());
+  parallelFor(jobs,threads,[&](int lane) {
+    const size_t start=p.size()*lane/jobs, end=p.size()*(lane+1)/jobs;
+    const Points points(p.begin()+start,p.begin()+end);
+    Points out, initial;
+    if(seed) initial.assign(seed->begin()+start,seed->begin()+end);
+    auto ok=flowSerial(a,b,points,out,seed?&initial:nullptr);
+    std::copy(out.begin(),out.end(),q.begin()+start);
+    std::copy(ok.begin(),ok.end(),valid.begin()+start);
+  });
+  return valid;
 }
 // Independent metric PnP from PREVIOUS stereo depths and current left
 // pixels. Used for diagnostics and bias corroboration only; no duplicate
@@ -99,7 +121,7 @@ static void stereoRotation(const Camera &c,const Camera &right,
 void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
                      const std::vector<cv::Mat> &right_pyramid, int limit,
                      std::vector<Track> &done,const Camera *camera,
-                     const Camera *right,const R *prediction) {
+                     const Camera *right,const R *prediction,int lk_threads,double refill_ratio) {
   rotation=RotationEvidence{};
   rotation.from=stamp; rotation.to=time;
   if (current_pyramid.empty())
@@ -107,7 +129,6 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
   const auto &img = current_pyramid[0];
   Points p, q;
   std::vector<Track> good;
-  cv::Mat mask(img.size(), CV_8U, cv::Scalar(255));
   if (!tracks.empty() && last.size() == img.size() && time - stamp < .25) {
     for (auto &tr : tracks) {
       auto it = tr.rbegin();
@@ -130,10 +151,10 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
         seed.push_back(pred);
       }
     }
-    auto ok = flow(last_pyramid, current_pyramid, p, q,seed.empty()?nullptr:&seed);
+    auto ok = flow(last_pyramid, current_pyramid, p, q,seed.empty()?nullptr:&seed,lk_threads);
     // A stale or clipped prediction must not destroy otherwise valid tracks.
     if(!seed.empty() && std::count(ok.begin(),ok.end(),uchar(1))<.65*p.size())
-      ok=flow(last_pyramid,current_pyramid,p,q);
+      ok=flow(last_pyramid,current_pyramid,p,q,nullptr,lk_threads);
     std::vector<double> displacement;
     for(size_t i=0;i<p.size();++i)if(ok[i])displacement.push_back(cv::norm(p[i]-q[i]));
     rotation.matches=int(displacement.size());
@@ -153,13 +174,16 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
       }
       tr.push_back({time, id, q[i]});
       good.push_back(std::move(tr));
-      cv::circle(mask, q[i], 12, 0, -1);
     }
   } else
     for (auto &tr : tracks)
       done.push_back(std::move(tr));
   tracks.swap(good);
-  if (int(tracks.size()) < limit) {
+  if (int(tracks.size()) < int(std::ceil(refill_ratio*limit))) {
+    // Only allocate/paint a full-frame detection mask when replenishment
+    // actually runs. Temporal tracks have the same current pixels/order.
+    cv::Mat mask(img.size(), CV_8U, cv::Scalar(255));
+    for (const auto &tr:tracks) cv::circle(mask,tr.back().pixel,12,0,-1);
     Points extra;
     cv::goodFeaturesToTrack(img, extra, limit - tracks.size(), .008, 13, mask);
     for (auto pt : extra) {
@@ -172,7 +196,7 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
     p.clear();
     for (auto &tr : tracks)
       p.push_back(tr.back().pixel);
-    auto ok = flow(current_pyramid, right_pyramid, p, q);
+    auto ok = flow(current_pyramid, right_pyramid, p, q,nullptr,lk_threads);
     for (size_t i = 0; i < p.size(); i++)
       if (ok[i] && std::abs(p[i].y - q[i].y) < .9 && p[i].x - q[i].x > .65 &&
           p[i].x - q[i].x < .35 * img.cols)
@@ -236,7 +260,7 @@ cv::Mat drawEye(const cv::Mat &frame,const std::vector<DebugPoint> &points,
   top<<label<<" | "<<health<<" "<<reason;
   middle<<"KLT "<<tracked<<" new "<<points.size()-tracked<<" stereo "<<stereo
         <<" mapped "<<mapped<<" map-fail "<<nreject;
-  bottom<<"fused "<<s.visual_tracks<<" map "<<s.visual_map<<" Pxyz "<<std::fixed
+  bottom<<"fused "<<s.visual_by_camera[camera]<<"/"<<s.visual_tracks<<" map "<<s.visual_map<<" Pxyz "<<std::fixed
         <<std::setprecision(3)<<pos_cov<<" blank "<<s.blank[camera];
   caption(im,top.str(),16);caption(im,middle.str(),32);caption(im,bottom.str(),48);
   return im;
@@ -259,7 +283,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
   using Clock = std::chrono::steady_clock;
   auto phase = Clock::now();
   auto elapsed_ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now()-phase).count(); };
-  stats.tracking_ms = stats.map_ms = stats.factor_ms = 0;
+  stats.tracking_ms = stats.map_ms = stats.factor_ms = stats.pyramid_ms = 0;
   std::array<std::vector<DebugPoint>,3> debug_points;
   std::vector<StereoLink> debug_links;
   std::unordered_set<uint64_t> debug_rejected;
@@ -342,24 +366,30 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
   int live_cameras = 0;
   for (int i=0; i<3; ++i)
     if (!usable[i].empty()) active_cameras[live_cameras++] = i;
+  const auto pyramid_start = Clock::now();
   parallelFor(live_cameras, cfg.vision_threads, [&](int job) {
     const int i = active_cameras[job];
     pyramids[i] = pyramid(usable[i]);
   });
+  stats.pyramid_ms=std::chrono::duration<double,std::milli>(Clock::now()-pyramid_start).count();
   std::array<std::vector<Track>, 3> finished;
+  const bool parallel_tracking = cfg.vision_threads > 1 &&
+                                 !usable[0].empty() && !usable[2].empty();
   auto track = [&](int i) {
     if (!usable[i].empty()) {
       // The rotation-seeded shallow LK prototype degraded heading in
       // the time-varying bias replay. Keep the proven P2.2 temporal
       // tracking path by default; geometry is independently monitored.
+      const auto start=Clock::now();
       const R *seed=nullptr;
       front[i].track(time, i, pyramids[i], i == 0 ? pyramids[1] : empty_pyramid,
-                     cfg.features, finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
-                     cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed);
+                     cfg.featureLimit(i), finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
+                     cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed,
+                     cfg.parallel_lk && (!parallel_tracking || i==1)?cfg.vision_threads:1,
+                     cfg.refill_ratio);
+      stats.camera_track_ms[i]=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
   };
-  const bool parallel_tracking = cfg.vision_threads > 1 &&
-                                 !usable[0].empty() && !usable[2].empty();
   if (parallel_tracking)
     parallelFor(2, cfg.vision_threads, [&](int job) { track(job * 2); });
   for (int i = 0; i < 3; i++) {
@@ -434,6 +464,16 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
           it = f.tracks.erase(it);
           continue;
         }
+      } else if (cfg.async_tracks && !keep_anchor && it->back().t != time &&
+                 !(int(prior.poses.size()) > cfg.window && it->front().t <= prior.poses.front().t) &&
+                 !(time-it->front().t >= .32) &&
+                 time-it->back().t <= .25) {
+        // Another camera tick must not terminate a still-live track merely
+        // because its maturity threshold elapsed. Preserve its own KLT
+        // reference and wait for a new measurement on that camera. If a
+        // required clone is leaving the window, retire before marginalizing.
+        ++it;
+        continue;
       } else if (keep_anchor) {
         // The KLT reference pixel must still correspond to f.last. If the
         // removed clone is its last observation (asynchronous missing stream),
@@ -461,9 +501,10 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
           if (!cfg.persistent_vision) active.push_back(*it);
         }
       } else if (time - it->front().t >=
-                     (cfg.persistent_vision ? cfg.track_update_sec + .025 * ((it->id / 3) % 3) : .32) ||
+                     (cfg.persistent_vision ? cfg.trackAge(i) + .025 * ((it->id / 3) % 3) : .32) ||
                  (int(prior.poses.size()) > cfg.window &&
-                  it->front().t <= prior.poses.front().t)) {
+                  it->front().t <= prior.poses.front().t) ||
+                 (cfg.async_tracks && time-it->front().t>=.32)) {
         // A mature, live track becomes a correlated landmark instead of
         // being discarded. No old pixels may be fused again.
         if (mapUpdate(*it, true)) {
@@ -505,7 +546,28 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
     std::stable_sort(done.begin(), done.end(), [](const Track &a, const Track &b) {
       return a.size() > b.size();
     });
-    done.resize(cfg.max_factor_tracks);
+    if (cfg.mono_factor_reserve && cfg.camera_enabled[2]) {
+      // Stereo contains two samples per time. A raw track-length sort alone
+      // can starve the independent down-looking camera. Reserve feasible
+      // temporal tracks, then fill unused capacity with the longest remaining
+      // tracks in deterministic order. No extra consumption or forced update.
+      std::vector<Track> selected;
+      selected.reserve(cfg.max_factor_tracks);
+      int reserved=0;
+      for (auto &tr:done) {
+        if (reserved>=cfg.mono_factor_reserve) break;
+        if (tr.size()>=3 && tr.front().camera==2 && tr.front().t!=tr.back().t) {
+          selected.push_back(std::move(tr));
+          tr.clear();
+          ++reserved;
+        }
+      }
+      for(auto &tr:done) {
+        if(int(selected.size())>=cfg.max_factor_tracks) break;
+        if(!tr.empty()) selected.push_back(std::move(tr));
+      }
+      done=std::move(selected);
+    } else done.resize(cfg.max_factor_tracks);
   }
   // Persistent mode consumes each pixel once; legacy mode also refits open
   // tracks against the persistent prior for a provisional output.
@@ -521,6 +583,17 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
   output = prior;
   if (!cfg.persistent_vision) fuse(output, active, false);
   stats.factor_ms = elapsed_ms();
+  for(int i=0;i<3;++i) {
+    if (!frames[i].empty() && cfg.camera_enabled[i]) {
+      ++stats.camera_frames[i];
+      stats.last_features[i]=stats.features[i];
+    }
+    if (stats.visual_by_camera[i]>0) {
+      stats.camera_fused_tracks[i]+=stats.visual_by_camera[i];
+      ++stats.camera_fused_batches[i];
+      stats.camera_fused_time[i]=t;
+    }
+  }
   stats.visual_dp = (output.x.p-before.p).norm();
   stats.visual_dv = (output.x.v-before.v).norm();
   const Eigen::AngleAxisd delta_rot(before.rot.transpose()*output.x.rot);

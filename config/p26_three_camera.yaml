@@ -1,0 +1,28 @@
+# P26 experimental parameter overlay. Load AFTER rm_flying_robot_p25a.yaml.
+# No calibration values here: the existing calibrated file remains the source.
+# Offline replay / disarmed bench only. ToF remains disabled.
+raviro:
+  ros__parameters:
+    enable:
+      mono: true
+      tof: false
+    vision:
+      transported_gauge: false
+      batch_gauge: true
+      gauge_reset_landmarks: false
+      gauge_reset_msckf: false
+      fixed_linearization: false
+      async_tracks: true
+      mono_features: 72
+      mono_landmarks: 6
+      mono_factor_reserve: 24
+      mono_track_update_sec: 0.18
+    compute:
+      vision_threads: 3
+      opencv_threads: 1
+      parallel_lk: true
+      parallel_rectify: true
+      refill_ratio: 1.0
+      # At 30 Hz this admits approximately every other mono frame.
+      mono_min_period_ms: 50.0
+    window: 14

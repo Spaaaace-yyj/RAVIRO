@@ -41,13 +41,14 @@ def stamp(message, frame, t):
 def run_case(node, mode):
     stereo = mode.startswith("stereo")
     yaml_intrinsics = mode.startswith("stereo_yaml")
-    p2 = mode.endswith(("_p2", "_p21", "_p22", "_p23", "_p25", "_p25r"))
-    p21 = mode.endswith(("_p21", "_p22", "_p23", "_p25", "_p25r"))
-    p22 = mode.endswith(("_p22", "_p23", "_p25", "_p25r"))
-    p23 = mode.endswith(("_p23", "_p25", "_p25r"))
+    p26 = mode.endswith("_p26")
+    p2 = p26 or mode.endswith(("_p2", "_p21", "_p22", "_p23", "_p25", "_p25r"))
+    p21 = p26 or mode.endswith(("_p21", "_p22", "_p23", "_p25", "_p25r"))
+    p22 = p26 or mode.endswith(("_p22", "_p23", "_p25", "_p25r"))
+    p23 = p26 or mode.endswith(("_p23", "_p25", "_p25r"))
     p25 = mode.endswith("_p25")
-    p25r = mode.endswith("_p25r")
-    enabled = ("left", "right") if stereo else ("mono", "tof")
+    p25r = p26 or mode.endswith("_p25r")
+    enabled = ("left", "right", "mono") if p26 else (("left", "right") if stereo else ("mono", "tof"))
     params = {
         "use_sim_time": False, "publish_tf": False, "publish_prediction": False,
         "reorder_ms": 80, "extrinsics.source": "yaml",
@@ -81,6 +82,12 @@ def run_case(node, mode):
                        "vision.gauge_reset_landmarks": False,
                        "vision.gauge_reset_msckf": False,
                        "debug.images": True, "debug.image_hz": 5.})
+    if p26:
+        params.update({"vision.async_tracks": True, "vision.mono_features": 60,
+                       "vision.mono_landmarks": 6, "vision.mono_factor_reserve": 20,
+                       "vision.mono_track_update_sec": .18, "window": 14,
+                       "compute.parallel_lk": True, "compute.parallel_rectify": True,
+                       "compute.mono_min_period_ms": 50.})
     for label in ("left", "right", "mono", "tof"):
         params["enable." + label] = label in enabled
         params["frames." + label] = "test_" + label
@@ -101,11 +108,15 @@ def run_case(node, mode):
         params["extrinsics.T_imu_left"] = identity
         params["extrinsics.T_imu_right"] = matrix(
             ((1, 0, 0), (0, 1, 0), (0, 0, 1)), (.04, 0., 0.))
-    else:
+    if p26:
+        params["extrinsics.T_imu_mono"] = down
+        params["timing.mono_offset_sec"] = .001
+    if not stereo:
         params["extrinsics.T_imu_mono"] = down
         params["extrinsics.T_imu_tof"] = down
     status, odom, fast, fast_status = [], [], [], []
     debug = []
+    mono_debug = []
     imu_stamps = set()
     subscribers = [
         node.create_subscription(String, "/raviro/status",
@@ -121,6 +132,9 @@ def run_case(node, mode):
     if p25r:
         subscribers.append(node.create_subscription(Image, "/raviro/debug/stereo",
                                                       lambda m: debug.append(m), qos_profile_sensor_data))
+    if p26:
+        subscribers.append(node.create_subscription(Image, "/raviro/debug/mono",
+                                                      lambda m: mono_debug.append(m), qos_profile_sensor_data))
     pubs = {}
     imu = node.create_publisher(Imu, "/config_test/imu", qos_profile_sensor_data)
     for label in enabled:
@@ -208,7 +222,7 @@ def run_case(node, mode):
                 while time.monotonic() < deadline:
                     rclpy.spin_once(node, timeout_sec=.02)
                 expected = "scale_source=1" if stereo else "scale_source=2"
-                mask = "enabled_mask=19" if stereo else "enabled_mask=28"
+                mask = "enabled_mask=23" if p26 else ("enabled_mask=19" if stereo else "enabled_mask=28")
                 assert any(s.startswith("TRACKING ") and expected in s and mask in s
                            for s in status), f"no healthy metric status: {status[-3:]}"
                 if yaml_intrinsics:
@@ -234,6 +248,12 @@ def run_case(node, mode):
                     assert debug, "no stereo debug image"
                     assert all(m.encoding == "bgr8" and m.width == 640 and m.height == 240
                                and m.step == 1920 and len(m.data) == 460800 for m in debug)
+                if p26:
+                    assert mono_debug and all(m.encoding == "bgr8" and m.width == 320
+                                              and m.height == 240 for m in mono_debug)
+                    assert any("parallel_lk=1" in s and "parallel_rectify=1" in s and "async_tracks=1" in s for s in status)
+                    assert any(int(s.split("mono_frames=")[1].split()[0]) > 0 for s in status)
+                    assert any(int(s.split("mono_budget_skipped=")[1].split()[0]) > 0 for s in status)
                 if p2:
                     assert len(fast) > 10, "fast prediction never initialized"
                     actual = [(m.header.stamp.sec,m.header.stamp.nanosec) for m in fast]
@@ -276,6 +296,7 @@ if __name__ == "__main__":
         run_case(node, "stereo_yaml_p23")
         run_case(node, "stereo_yaml_p25")
         run_case(node, "stereo_yaml_p25r")
+        run_case(node, "stereo_yaml_p26")
         run_case(node, "plane")
     finally:
         node.destroy_node()

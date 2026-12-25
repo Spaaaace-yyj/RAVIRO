@@ -25,6 +25,15 @@ struct Config {
          pixel_sigma = .65;
   int features = 70, window = 8, landmarks_per_camera = 8;
   int vision_threads = 1; // independent tracking/factor jobs; 1 = serial
+  bool parallel_lk = false; // deterministic point partitions, no nested teams
+  double refill_ratio = 1.; // replenish below fraction of camera feature budget
+  int mono_features = -1, mono_landmarks = -1; // -1 = legacy per-camera limits
+  int mono_factor_reserve = 0; // reserved slots when front and down compete
+  bool async_tracks = false; // do not retire a live track on another camera tick
+  double mono_track_update_sec = -1.; // -1 = legacy maturity threshold
+  double trackAge(int i) const { return i==2 && mono_track_update_sec>0 ? mono_track_update_sec : track_update_sec; }
+  int featureLimit(int i) const { return i == 2 && mono_features >= 0 ? mono_features : features; }
+  int landmarkLimit(int i) const { return i == 2 && mono_landmarks >= 0 ? mono_landmarks : landmarks_per_camera; }
   bool jump = true;
   // Healthy IMU as kinematic input; clipped groups revert to the
   // extended-state measurement model. Default false preserves P2 behavior.
@@ -98,7 +107,7 @@ struct Frontend {
   void track(double, int, const std::vector<cv::Mat> &,
              const std::vector<cv::Mat> &, int, std::vector<Track> &,
              const Camera *camera = nullptr, const Camera *right = nullptr,
-             const R *prediction = nullptr);
+             const R *prediction = nullptr, int lk_threads = 1, double refill_ratio = 1.);
 };
 struct Clone : Pose {
   double t;
@@ -192,7 +201,11 @@ struct Stats {
            correction_rejected = 0;
   V visual_dtheta = V::Zero(), visual_delta_bg = V::Zero(),
     visual_delta_ba = V::Zero();
-  double tracking_ms = 0, map_ms = 0, factor_ms = 0;
+  double tracking_ms = 0, map_ms = 0, factor_ms = 0, pyramid_ms = 0;
+  // Latest per-camera values survive asynchronous batches from other cameras.
+  std::array<double,3> camera_track_ms{}, camera_fused_time{-100,-100,-100};
+  std::array<int,3> last_features{};
+  std::array<uint64_t,3> camera_frames{}, camera_fused_tracks{}, camera_fused_batches{};
   RotationEvidence rotation;
   V rotation_gyro_error = V::Zero(), bias_anchor = V::Zero(),
     bias_candidate = V::Zero(), bias_uncertainty = V::Zero();

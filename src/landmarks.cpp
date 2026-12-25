@@ -25,7 +25,7 @@ bool project(const Camera &c, const Clone &p, const V &X, const Sample &u,
 } // namespace
 
 bool Estimator::promote(const Track &tr) {
-  if (!scale || cfg.landmarks_per_camera == 0 || tr.size() < 4 ||
+  if (!scale || tr.empty() || cfg.landmarkLimit(tr.front().camera) == 0 || tr.size() < 4 ||
       tr.back().t != t)
     return false;
   prior.ensureGauge();
@@ -33,7 +33,7 @@ bool Estimator::promote(const Track &tr) {
   int count = 0;
   for (const auto &lm : prior.landmarks)
     count += lm.camera == camera;
-  if (count >= cfg.landmarks_per_camera)
+  if (count >= cfg.landmarkLimit(camera))
     return false;
   std::vector<int> ids;
   R A = R::Zero();

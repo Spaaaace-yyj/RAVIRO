@@ -1,6 +1,7 @@
 #include "raviro.hpp"
 #include "calibration.hpp"
 #include "pinhole.hpp"
+#include "parallel.hpp"
 #include "predictor.hpp"
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <set>
@@ -141,10 +142,12 @@ class Node : public rclcpp::Node {
   std::array<int64_t, 4> offset_ns{};
   int64_t stereo_tolerance = 0;
   uint64_t stereo_pairs = 0, async_pairs = 0, stereo_skipped = 0;
+  int64_t mono_min_period = 0, last_mono_admitted = -1;
+  uint64_t mono_budget_skipped = 0, mono_lag_skipped = 0;
   std::array<uint64_t, 5> late_by_stream{};
   // When recovering from load, retain the newest complete eligible pair
   // rather than spending the remaining budget on obsolete stereo work.
-  bool coalesce_stereo = false;
+  bool coalesce_stereo = false, parallel_rectify = false;
   Pose imuFromSensor(int i) const {
     const auto &b = mounts.at(imu_frame);
     const auto &p = mounts.at(names[i]);
@@ -425,6 +428,7 @@ class Node : public rclcpp::Node {
     last_anchor = -1;
     queue.clear();
     last = latest = published = -1;
+    last_mono_admitted = -1;
     resets++;
     logged_ready = logged_scale = logged_stereo = false;
     visual_ms = tof_ms = decode_ms = 0;
@@ -540,7 +544,7 @@ class Node : public rclcpp::Node {
       }
     }
   }
-  cv::Mat decode(const Image &m, int i) {
+  cv::Mat decode(const Image &m, int i, bool defer_rectification = false) {
     auto invalid = [&](const std::string &why) {
       reject(i, why);
       return cv::Mat{};
@@ -566,7 +570,7 @@ class Node : public rclcpp::Node {
         return invalid("image resolution differs from YAML calibration");
       c = cal.cam;
       accepted(i);
-      return cal.rectify(input);
+      return defer_rectification ? input : cal.rectify(input);
     }
     if (!info[i])
       return invalid("missing CameraInfo");
@@ -602,7 +606,7 @@ class Node : public rclcpp::Node {
     for (int i = 0; i < 4; i++)
       if (batch.image[i]) {
         auto decode_start = Tick::now();
-        auto mat = decode(*batch.image[i], i);
+        auto mat = decode(*batch.image[i], i, parallel_rectify && i<3);
         if (i < 3) {
           camera_received = true;
           decode_total += elapsed(decode_start) * 1000.;
@@ -618,6 +622,22 @@ class Node : public rclcpp::Node {
           any = true;
         }
       }
+    if (parallel_rectify && any) {
+      // Validation, logging and updates to camera models stay on the single
+      // estimator thread. The immutable calibration maps and source buffers
+      // can be remapped concurrently, one independent output per camera.
+      const auto start = Tick::now();
+      std::array<int,3> jobs{};
+      int count=0;
+      for (int i=0;i<3;++i)
+        if (!frames[i].empty() && yaml_intrinsics[i] && !image_calibration[i].map1.empty())
+          jobs[count++]=i;
+      parallelFor(count,cfg.vision_threads,[&](int j){
+        const int i=jobs[j];
+        frames[i]=image_calibration[i].rectify(frames[i]);
+      });
+      decode_total+=elapsed(start)*1000.;
+    }
     if (camera_received) decode_ms = decode_total;
     if (!frames[0].empty() && !frames[1].empty()) {
       auto &l = filter.cam[0];
@@ -744,12 +764,29 @@ class Node : public rclcpp::Node {
         for (int i = 0; i < 3; ++i) {
           if (!stale && i == 2) continue;
           visual_skipped += bool(entry.mapped().image[i]);
+          if (i==2 && entry.mapped().image[i]) ++mono_lag_skipped;
           entry.mapped().image[i].reset();
         }
         if (!entry.mapped().imu && !entry.mapped().image[2] && !entry.mapped().image[3]) {
           if (elapsed(slice) >= .004) break;
           continue;
         }
+      }
+      // Rate-limit only independent down-looking frames before rectification
+      // and tracking. Preserve exact original stamps and every IMU sample.
+      // Drop reason is distinct from overload, so A/B logs are auditable.
+      if (entry.mapped().image[2]) {
+        if (mono_min_period && last_mono_admitted >= 0 &&
+            last-last_mono_admitted < mono_min_period) {
+          ++mono_budget_skipped;
+          entry.mapped().image[2].reset();
+          if (!entry.mapped().imu &&
+              std::none_of(entry.mapped().image.begin(),entry.mapped().image.end(),
+                           [](const auto &m){return bool(m);})) {
+            if (elapsed(slice)>=.004) break;
+            continue;
+          }
+        } else last_mono_admitted=last;
       }
       try {
         auto began = Tick::now();
@@ -785,6 +822,26 @@ class Node : public rclcpp::Node {
         << " features_left=" << s.features[0]
         << " features_right=" << s.features[1]
         << " features_mono=" << s.features[2]
+        << " last_features_left=" << s.last_features[0]
+        << " last_features_right=" << s.last_features[1]
+        << " last_features_mono=" << s.last_features[2]
+        << " left_frames=" << s.camera_frames[0]
+        << " left_fused_tracks=" << s.camera_fused_tracks[0]
+        << " left_fused_batches=" << s.camera_fused_batches[0]
+        << " mono_frames=" << s.camera_frames[2]
+        << " mono_fused_tracks=" << s.camera_fused_tracks[2]
+        << " mono_fused_batches=" << s.camera_fused_batches[2]
+        << " mono_map_count=" << s.maps_by_camera[2]
+        << " mono_fusion_age=" << f.t-s.camera_fused_time[2]
+        << " mono_budget_skipped=" << mono_budget_skipped
+        << " mono_lag_skipped=" << mono_lag_skipped
+        << " mono_track_ms=" << s.camera_track_ms[2]
+        << " left_track_ms=" << s.camera_track_ms[0]
+        << " pyramid_ms=" << s.pyramid_ms
+        << " decode_ms=" << decode_ms
+        << " parallel_lk=" << f.cfg.parallel_lk
+        << " parallel_rectify=" << parallel_rectify
+        << " async_tracks=" << f.cfg.async_tracks
         << " blank_left=" << s.blank[0]
         << " blank_right=" << s.blank[1]
         << " blank_mono=" << s.blank[2]
@@ -1053,6 +1110,18 @@ public:
     cfg.gyro_bias_static_sigma = startupParam("imu.gyro_bias_static_sigma", .02);
     cfg.track_update_sec = startupParam("vision.track_update_sec", .12);
     cfg.max_factor_tracks = startupParam("vision.max_factor_tracks", 80);
+    cfg.mono_features = startupParam("vision.mono_features", -1);
+    cfg.mono_landmarks = startupParam("vision.mono_landmarks", -1);
+    cfg.mono_factor_reserve = startupParam("vision.mono_factor_reserve", 0);
+    cfg.mono_track_update_sec = startupParam("vision.mono_track_update_sec", -1.);
+    cfg.async_tracks = startupParam("vision.async_tracks", false);
+    cfg.parallel_lk = startupParam("compute.parallel_lk", false);
+    parallel_rectify = startupParam("compute.parallel_rectify", false);
+    cfg.refill_ratio = startupParam("compute.refill_ratio", 1.);
+    const double mono_period = startupParam("compute.mono_min_period_ms",0.);
+    if (!std::isfinite(mono_period) || mono_period<0. || mono_period>200.)
+      throw std::invalid_argument("compute.mono_min_period_ms must be 0..200");
+    mono_min_period=std::llround(mono_period*1e6);
     fast_enabled = startupParam("compute.fast_prediction", false);
     coalesce_stereo = startupParam("compute.coalesce_stereo", false);
     cfg.vision_threads = startupParam("compute.vision_threads", 1);
