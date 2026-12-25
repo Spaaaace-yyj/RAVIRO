@@ -3,6 +3,10 @@
 验证对象为 [33d2e23](https://github.com/Spaaaace-yyj/RAVIRO/commit/33d2e23a26fab67ab4b38f666f2e47615e00dae6) 的算法，仿真固定在 [b1201b2](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/commit/b1201b22187ac33f42a978eaba3714e63b17e3ca)。仿真代码作为测试依赖，正常构建节点不需要链接 MuJoCo。
 
 
+## P26 三相机回归（2026-12-25）
+
+[完整测试及性能消融](docs/reviews/P26_20261225.md)：新增 CTest `async_three_camera_p26`（独立时间戳、下视真实融合、相机遮挡、PSD、LK像素等价）。最终三组核心回归通过；ROS2 节点/transport、A7Z 共载及真实原始输入待测。合成精度不代表实机精度。
+
 ## P25-A 独立复核（2026-12-24）
 
 算法提交 `7fc8b9b34c9c7d16940a77b1cec9c435358cb932`，父版本 P24-D。详见 [P25-A 审查与测试矩阵](docs/reviews/P25A_20261224.md)。x86_64 本地核心编译，8 项独立 C++ 测试（core/calibration/p2/p21/p22/p23/p24/p25）通过；未实际运行 ROS/MuJoCo/A7Z。P25 专项真实相对 yaw 10°带3°估计误差，修正后约10.00°；世界偏移30°保持，最终 HN 数值约 1e-12，landmark 实际 promote/observe、F、augmentation、reset、clip、rank 和 PSD 检查通过。

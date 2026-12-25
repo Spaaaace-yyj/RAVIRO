@@ -3,7 +3,12 @@
 更新：2026-12-23（北京时间）。适用对象：接手开发的 DeepSeek/其他 AI、实测负责人杨昱杰，以及回归审查的 ChatGPT。**先读本文件、[AGENTS.md](../AGENTS.md)、[ALGORITHM.md](../ALGORITHM.md)、[TESTS.md](../TESTS.md)，再改代码。**
 
 
-## 最新接手入口（2026-12-24，优先于历史 P23/P24 计划）
+## 最新接手入口 — P26（2026-12-25）
+
+- [P26 三相机融合与性能候选](reviews/P26_20261225.md) 是当前入口，基于 P25-R；不覆盖 P25-R/P25-A 或 DeepSeek 独立分支。
+- 先做同原始三相机+IMU数据的 P25-R / P26 双目性能 / P26 三相机对照，再决定是否采用。保留 P25-R 算法及原标定；禁止用放宽健康阈值、重置协方差或锁死 yaw 掩盖失效。当前 ToF 未启用，冲击与 A7Z 共载尚待验证。
+
+## P25-A 历史接手入口（2026-12-24）
 
 - ChatGPT P25-A 新候选：`p25a-transported-gauge`；父版本 DeepSeek P24-D `5e6c8d35af0690f6ef762bc9fd7e55eef24434e5`。不覆盖 main、P23、DeepSeek D/E/F。
 - [独立复核、实现和实验矩阵](reviews/P25A_20261224.md) 为当前入口；P24-D 审查保留不变。P24-E/F 的降权和过滤不自动集成。

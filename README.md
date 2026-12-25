@@ -8,7 +8,11 @@ Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C
 - [测试条件、实测误差和限制](TESTS.md)
 - [仿真接口与传感器布局](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/blob/b1201b22187ac33f42a978eaba3714e63b17e3ca/src/drone_sim/docs/SENSOR_RIG.md)
 
-## 当前开发状态（2026-12-24）
+## 当前开发状态 — P26 (2026-12-25)
+
+P26 is a separate three-camera candidate based on P25-R. See [P26 integration, startup and regression](docs/reviews/P26_20261225.md) for instructions, limitations and target-board A/B tests. Load the existing calibrated P25-A YAML followed by `config/p26_three_camera.yaml`; the overlay selects P25-R batch gauge, enables down-camera fusion and bounds compute. No ToF or flight-controller integration is enabled by this candidate. Older P25-A instructions below are historical, not recommended for current tests.
+
+## P25-A 历史状态（2026-12-24）
 
 **P25-A 独立候选：优先真实相对 yaw 和位置的一致性。** 以 DeepSeek P24-D 为父版本，参考 [OpenVINS FEJ](https://docs.openvins.com/fej.html) 实现 transported gauge OC（不是完整 FEJ 移植）。保留四个不可观方向，使用与协方差相同的传播、增广、边缘化、重置变换；视觉因子在 prior 坐标内约束实际使用的雅可比。保留视觉修正和在线 gyro bias，不把 yaw 锁死。暂不启用 ToF 和下视。参见 [P25-A 独立审查与实验方案](docs/reviews/P25A_20261224.md)。
 

@@ -1,11 +1,11 @@
 # RAVIRO 协作开发规则（所有 AI/开发者）
 
-本仓库由杨昱杰负责实物测试、需求及最终仓库操作。ChatGPT 是当前 P25 主设计/技术复核方；DeepSeek 或其他开发者提出独立候选改进，后续由 ChatGPT 交叉审查是否采用。所有结论以可重复证据为准，不因模型名称而自动认可/否决。**先读 docs/DEVELOPMENT_HANDOFF.md、ALGORITHM.md、TESTS.md、README.md。**
+本仓库由杨昱杰负责实物测试、需求及最终仓库操作。ChatGPT 是当前 P26 主设计/技术复核方；DeepSeek 或其他开发者提出独立候选改进，后续由 ChatGPT 交叉审查是否采用。所有结论以可重复证据为准，不因模型名称而自动认可/否决。**先读 docs/DEVELOPMENT_HANDOFF.md、ALGORITHM.md、TESTS.md、README.md。**
 
 ## 不可违反的工程边界
 
-- 冻结算法基线：`b677414ef8d332b47f55cd27ce57b0544bcf63d5`（`p23-rotation-bias-guard`）；交接基于该 commit 的独立文档分支 `handoff/p23-review-20261223`。在各自独立的候选分支工作（当前候选 `p25a-transported-gauge`，后续 `deepseek/p25-<topic>`）；不得 force push、删除、改写 main / P23 / 他人分支或擅自合并。每个变更一个可审查 commit，保留可回滚参数。未经用户认可，不安装新依赖、不改变其他仓库、真实标定、飞控配置或用户文件。
-- 当前优先 P25-A：以 P24-D 独立分支为父版本，验证 OpenVINS FEJ 启发的 transported observability constraint（OC），参考 [P25-A 审查](docs/reviews/P25A_20261224.md)。P24-E/F 不自动合入；不要冻结 yaw、继续盲调 gyro bias gain、按年龄丢像素或人为削弱视觉。P25-A 还是候选，原始包及 A7Z 复测前不合并。第三相机/ToF/冲击整机功能延后，不混改。
+- 冻结算法基线：`b677414ef8d332b47f55cd27ce57b0544bcf63d5`（`p23-rotation-bias-guard`）；交接基于该 commit 的独立文档分支 `handoff/p23-review-20261223`。在各自独立的候选分支工作（当前候选 `p26-three-camera-parallel`，后续 `deepseek/p26-<topic>`）；不得 force push、删除、改写 main / P23 / 他人分支或擅自合并。每个变更一个可审查 commit，保留可回滚参数。未经用户认可，不安装新依赖、不改变其他仓库、真实标定、飞控配置或用户文件。
+- 当前优先 P26：[三相机融合与性能候选](docs/reviews/P26_20261225.md)，基于 P25-R，保留旧分支，不回退到 P25-A 长期 gauge transport。不改变健康阈值、不冻结 yaw、不隐藏 LOST；先做三相机同包回放及 A7Z 性能复核，ToF、冲击整机验证后续独立进行。
 - 不伪造测试、精度、CPU、CI 或真值，不把旧仿真结果/旧 VINS 外参当当前对照。不删失败结果，不改历史基线统计，不以单一有利指标替代全部验收。原始录包、完整姿态/偏置时间线和详细指标 JSON 由用户私下保管，未经明确授权不提交外部仓库；仓库保留必要汇总和可复算脚本。使用固定原始输入、时间窗、软件版本、标定和评估脚本，记录所有改动；没有图像的输出袋不是原始 VIO 输入。
 - 保持 ROS2 Humble / Ubuntu 22.04 / C++17 / ARM64 A7Z 可构建；默认保留现有话题、时间戳、数据类型、坐标约定和诊断接口。新增诊断必须可关闭、内存/队列有界，不能影响常态实时性；不得用无限队列掩盖积压。
 - 数学不变量：右扰动、旋转矩阵合法、联合协方差及交叉项完整、PSD/对称、gauge 平移和 yaw 不可观、像素只消费一次、已吸收 IMU 不重复融合、健康 gyro 输入与削顶回退语义一致。不能硬锁 yaw/所有 bias，不能在未知运动时强设位置/速度为零，不能把 PnP、同一深度及重投影当独立数据重复融合。任何部分增益必须保持实际状态和后验协方差一致；误差坐标、F/H/J、增广/边缘化/重置要有数值差分或严格单测。
