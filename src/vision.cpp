@@ -150,6 +150,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   Estimate base = s;
   const State before_fuse = base.x;
   bool diag_applied = false;
+  uint32_t diag_camera_flags=0;
   int diag_rows = 0;
   double diag_nis = std::numeric_limits<double>::quiet_NaN();
   double diag_innovation = std::numeric_limits<double>::quiet_NaN();
@@ -273,6 +274,8 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       if (!pass && result.geometry_failed) ++stats.geometry_rejected;
       else if (!pass && !accepted[index]) ++stats.innovation_rejected;
       if (!result.valid) continue;
+      if(commit && cfg.diagnostic_ledger)
+        for(const auto &sample:tr) diag_camera_flags|=diagnosticCameraFlag(sample.camera);
       const auto &J = result.J;
       const auto &r = result.r;
       const bool stereo = result.stereo, on_plane = result.on_plane;
@@ -381,6 +384,6 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   if (cfg.diagnostic_ledger && diag_applied && &s == &prior)
     recordDiagnostic(EventKind::kMsckfFinal, before_fuse, s, 0., diag_nis,
                      diag_innovation, uint32_t(diag_rows),
-                     kDiagnosticFlagAccepted, diag_gauge_residual, diag_gauge_post);
+                     kDiagnosticFlagAccepted|diag_camera_flags, diag_gauge_residual, diag_gauge_post);
 }
 } // namespace raviro

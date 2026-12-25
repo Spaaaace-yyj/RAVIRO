@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <exception>
 #include <vector>
+#include <opencv2/core.hpp>
 
 namespace raviro {
 // Each job must own its output; shared estimator state is read-only.
@@ -25,5 +26,25 @@ template <class F> void parallelFor(int count, int threads, F &&job) {
   }
 #endif
   for (int i = 0; i < count; ++i) job(i);
+}
+// Native image kernels (LK, GFTT, remap) share OpenCV's bounded team.
+// Use the same backend for independent image jobs, rather than nesting
+// an OpenMP team around an internally parallel OpenCV kernel.
+template <class F> void imageParallelFor(int count, int threads, bool native, F &&job) {
+  if (!native) {
+    parallelFor(count,threads,job);
+    return;
+  }
+  if (count <= 1 || threads <= 1) {
+    for(int i=0;i<count;++i) job(i);
+    return;
+  }
+  std::vector<std::exception_ptr> errors(count);
+  cv::parallel_for_(cv::Range(0,count), [&](const cv::Range &range) {
+    for(int i=range.start;i<range.end;++i) {
+      try { job(i); } catch(...) { errors[i]=std::current_exception(); }
+    }
+  },std::min(count,threads));
+  for(const auto &error:errors) if(error) std::rethrow_exception(error);
 }
 } // namespace raviro

@@ -8,7 +8,10 @@ Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C
 - [测试条件、实测误差和限制](TESTS.md)
 - [仿真接口与传感器布局](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/blob/b1201b22187ac33f42a978eaba3714e63b17e3ca/src/drone_sim/docs/SENSOR_RIG.md)
 
-## 当前候选 — P26-R (2026-12-25)
+## 当前候选 — P26-P (2026-12-25)
+P26-R 同包 LOST 已消失，但下视有效融合严重不足。P26-P 加入双流预算、反向 LK 有效候选压缩、可选 OpenCV 原生并行及分项耗时/相机来源 yaw 诊断。见 [P26-P 实测评估、启动、A/B](docs/reviews/P26P_20261225.md)。在原 P26-R 三层参数后追加 p26p_performance.yaml，只做离线/拆桨台架验证。
+
+## 历史候选 — P26-R (2026-12-25)
 P26 三相机实测发现视觉更新超时导致间歇 LOST；P26-R 在独立分支中加入双目优先预算、短轨迹保留与真实 rolling evidence。见 [分析、启动、回归与复测](docs/reviews/P26R_20261225.md)。依次加载 rm_flying_robot_p25a.yaml、p26_three_camera.yaml、p26r_stability.yaml。尚需实机回放核验；仅离线/拆桨台架。后续 ToF 开发见 [交接](docs/TOF_HANDOFF.md) 与 [DeepSeek 提示词](docs/DEEPSEEK_PROMPT.md)。
 
 ## 历史开发状态 — P26 (2026-12-25)

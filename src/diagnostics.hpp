@@ -62,6 +62,11 @@ static_assert(sizeof(DiagnosticEvent) == 624,
               "DiagnosticEvent layout must match tools/analyze_p24_events.py");
 constexpr uint32_t kDiagnosticFlagAccepted = 1u << 0;
 constexpr uint32_t kDiagnosticFlagFinal = 1u << 1;
+// Backward-compatible v3 flags. Bits 8..10 identify actual pixel cameras
+// contributing to a committed visual update (mixed batch remains mixed).
+constexpr uint32_t diagnosticCameraFlag(int camera) {
+  return camera>=0 && camera<3 ? (1u << (8+camera)) : 0u;
+}
 struct DiagnosticFileHeader {
   uint64_t magic;
   uint32_t version;

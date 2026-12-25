@@ -27,6 +27,8 @@ struct Config {
   int features = 70, window = 8, landmarks_per_camera = 8;
   int vision_threads = 1; // independent tracking/factor jobs; 1 = serial
   bool parallel_lk = false; // deterministic point partitions, no nested teams
+  bool native_image_parallel = false; // OpenCV team, no nested manual LK
+  bool prune_reverse_lk = false; // identical final acceptance, skip impossible candidates
   double refill_ratio = 1.; // replenish below fraction of camera feature budget
   int mono_features = -1, mono_landmarks = -1; // -1 = legacy per-camera limits
   int mono_factor_reserve = 0; // reserved slots when front and down compete
@@ -100,6 +102,10 @@ struct RotationEvidence {
   bool valid = false;
   R delta = R::Identity(); // relative body rotation R_from^T R_to
 };
+struct TrackTiming {
+  double temporal_ms=0., detect_ms=0., stereo_ms=0., pnp_ms=0.;
+  unsigned reverse_skipped=0;
+};
 struct Frontend {
   cv::Mat last;
   std::vector<cv::Mat> last_pyramid;
@@ -107,10 +113,11 @@ struct Frontend {
   double stamp = -1;
   uint64_t next_id = 0;
   RotationEvidence rotation;
+  TrackTiming timing;
   void track(double, int, const std::vector<cv::Mat> &,
              const std::vector<cv::Mat> &, int, std::vector<Track> &,
              const Camera *camera = nullptr, const Camera *right = nullptr,
-             const R *prediction = nullptr, int lk_threads = 1, double refill_ratio = 1.);
+             const R *prediction = nullptr, int lk_threads = 1, double refill_ratio = 1., bool prune_reverse = false);
 };
 struct Clone : Pose {
   double t;
@@ -207,6 +214,7 @@ struct Stats {
   double tracking_ms = 0, map_ms = 0, factor_ms = 0, pyramid_ms = 0;
   // Latest per-camera values survive asynchronous batches from other cameras.
   std::array<double,3> camera_track_ms{}, camera_fused_time{-100,-100,-100};
+  std::array<TrackTiming,3> camera_timing{};
   std::array<int,3> last_features{};
   std::array<uint64_t,3> camera_frames{}, camera_fused_tracks{}, camera_fused_batches{};
   RotationEvidence rotation;

@@ -192,6 +192,30 @@ def summarize(events, bag=None, windows=DEFAULT_WINDOWS):
     for e in events:
         kinds[e['kind_name']].append(e)
 
+    # P26-P uses bits 8..10 of the existing v3 flags for actual pixel
+    # sources. Unknown historical events stay explicitly unclassified.
+    # A mixed-camera joint Kalman update cannot be decomposed by camera.
+    visual_groups = defaultdict(list)
+    for e in events:
+        if e['kind'] not in (4, 5, 6) or not e['flags'] & ACCEPTED:
+            continue
+        mask = (e['flags'] >> 8) & 7
+        source = ('unknown' if mask == 0 else
+                  'mixed' if mask & 4 and mask & 3 else
+                  'down' if mask & 4 else 'front')
+        visual_groups[e['kind_name'] + '/' + source].append(e)
+    visual_sources = {}
+    for label, es in sorted(visual_groups.items()):
+        # Report rotational correction projection, not additive Euler yaw
+        # or independent counterfactual trajectory attribution.
+        visual_sources[label] = {
+            'count': len(es),
+            'world_rotvec_sum_deg': np.degrees(np.array(
+                [e['world_rotvec'] for e in es]).sum(axis=0)).tolist(),
+            'world_rotvec_abs_sum_deg': np.degrees(np.abs(np.array(
+                [e['world_rotvec'] for e in es])).sum(axis=0)).tolist(),
+            'h_rows': finite_stats([e['h_rows'] for e in es]),
+        }
     out_kinds = {}
     for kind, es in sorted(kinds.items()):
         world = np.array([e['world_rotvec'] for e in es])
@@ -277,7 +301,7 @@ def summarize(events, bag=None, windows=DEFAULT_WINDOWS):
         'input_mask_counts': dict(Counter(int(e['input_mask']) for e in events)),
         'euler_warning': 'world_yaw_deg is a matrix yaw projection for display; '
                          'the ledger and world_rotvec use strict SO(3).',
-        'kinds': out_kinds, 'windows': out_windows,
+        'kinds': out_kinds, 'visual_sources': visual_sources, 'windows': out_windows,
         'odometry_windows': odom_windows,
     }
 

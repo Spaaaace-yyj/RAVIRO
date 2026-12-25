@@ -150,6 +150,9 @@ class Node : public rclcpp::Node {
   // rather than spending the remaining budget on obsolete stereo work.
   bool coalesce_stereo = false, parallel_rectify = false, stereo_priority = false;
   VisualBudget visual_budget;
+  BalancedVisualBudget balanced_budget;
+  bool balanced_visual_budget=false;
+  uint64_t stereo_budget_skipped=0;
   uint64_t stereo_protected = 0, mono_priority_skipped = 0;
   Pose imuFromSensor(int i) const {
     const auto &b = mounts.at(imu_frame);
@@ -433,6 +436,7 @@ class Node : public rclcpp::Node {
     last = latest = published = -1;
     last_mono_admitted = -1;
     visual_budget.reset();
+    balanced_budget.reset();
     resets++;
     logged_ready = logged_scale = logged_stereo = false;
     visual_ms = tof_ms = decode_ms = 0;
@@ -483,8 +487,16 @@ class Node : public rclcpp::Node {
       bool discontinuity = false;
       {
         std::unique_lock<std::mutex> lock(ingress_mutex);
-        ingress_cv.wait_for(lock, std::chrono::milliseconds(3),
-                            [&] { return stop_worker || !ingress.empty(); });
+        // If the ordered worker already has eligible work, don't insert a
+        // 3 ms poll sleep between visual/IMU slices just because no new DDS
+        // callback has arrived. Still service ingress on every iteration.
+        const bool ready_work=balanced_visual_budget && mounts.count(imu_frame) &&
+          !queue.empty() && (latest-queue.begin()->first>=hold ||
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Tick::now()-queue.begin()->second.arrival).count()>=hold*3);
+        if(!ready_work)
+          ingress_cv.wait_for(lock, std::chrono::milliseconds(3),
+                              [&] { return stop_worker || !ingress.empty(); });
         if (stop_worker) return;
         pending.swap(ingress);
         ingress_depth = pending.size();
@@ -636,7 +648,7 @@ class Node : public rclcpp::Node {
       for (int i=0;i<3;++i)
         if (!frames[i].empty() && yaml_intrinsics[i] && !image_calibration[i].map1.empty())
           jobs[count++]=i;
-      parallelFor(count,cfg.vision_threads,[&](int j){
+      imageParallelFor(count,cfg.vision_threads,cfg.native_image_parallel,[&](int j){
         const int i=jobs[j];
         frames[i]=image_calibration[i].rectify(frames[i]);
       });
@@ -761,11 +773,15 @@ class Node : public rclcpp::Node {
       // stereo pair, but retain IMU and ToF measurements at this timestamp.
       const bool old_pair = entry.mapped().image[0] && entry.mapped().image[1];
       const bool stale = max_visual_lag && latest-last > max_visual_lag;
-      const bool would_coalesce = coalesce_stereo && old_pair &&
+      const bool would_coalesce = !balanced_visual_budget && coalesce_stereo && old_pair &&
           latest-last > hold + 33000000LL && newerStereoReady(last);
-      const bool superseded = stereo_priority ?
-          visual_budget.coalesce(last,would_coalesce) : would_coalesce;
-      if(stereo_priority && would_coalesce && !superseded && !stale)
+      // In balanced mode, reserve actual time slots for both cameras,
+      // before accumulating a backlog. Hard stale drops still win.
+      const bool budget_skip=balanced_visual_budget && old_pair && !balanced_budget.frontDue(last);
+      const bool superseded = balanced_visual_budget ? budget_skip :
+          (stereo_priority ? visual_budget.coalesce(last,would_coalesce) : would_coalesce);
+      if(budget_skip && !stale) ++stereo_budget_skipped;
+      if(!balanced_visual_budget && stereo_priority && would_coalesce && !superseded && !stale)
         ++stereo_protected;
       if (stale || superseded) {
         stereo_skipped += old_pair;
@@ -784,12 +800,13 @@ class Node : public rclcpp::Node {
       // and tracking. Preserve exact original stamps and every IMU sample.
       // Drop reason is distinct from overload, so A/B logs are auditable.
       if (entry.mapped().image[2]) {
-        const bool base_skip=mono_min_period && last_mono_admitted>=0 &&
+        const bool base_skip=!balanced_visual_budget && mono_min_period && last_mono_admitted>=0 &&
             last-last_mono_admitted<mono_min_period;
         const bool same_pair=entry.mapped().image[0] && entry.mapped().image[1];
-        const bool priority_skip=stereo_priority && !base_skip &&
-            !visual_budget.allowDown(last,mono_min_period,newerStereoReady(last),
-              same_pair,filter.t-filter.stats.metric<.3,latest-last>hold+20000000LL);
+        const bool priority_skip=balanced_visual_budget ? !balanced_budget.downDue(last) :
+            (stereo_priority && !base_skip &&
+             !visual_budget.allowDown(last,mono_min_period,newerStereoReady(last),
+               same_pair,filter.t-filter.stats.metric<.3,latest-last>hold+20000000LL));
         if (base_skip || priority_skip) {
           ++mono_budget_skipped;
           if(priority_skip) ++mono_priority_skipped;
@@ -808,7 +825,13 @@ class Node : public rclcpp::Node {
         const auto before_mono=filter.stats.camera_frames[2];
         process(last, entry.mapped());
         double ms = elapsed(began) * 1000;
-        if(stereo_priority)
+        if(balanced_visual_budget) {
+          const bool front=stereo_pairs>before_pairs, down=filter.stats.camera_frames[2]>before_mono;
+          if(front||down)
+            balanced_budget.observe(last,front,down,ms,mono_min_period,
+               cfg.camera_enabled[2],down && newerStereoReady(last));
+        }
+        else if(stereo_priority)
           visual_budget.observe(last,stereo_pairs>before_pairs,
              filter.stats.camera_frames[2]>before_mono,ms);
         ++batches;
@@ -857,8 +880,21 @@ class Node : public rclcpp::Node {
         << " stereo_priority=" << stereo_priority
         << " stereo_budget_protected=" << stereo_protected
         << " mono_priority_skipped=" << mono_priority_skipped
-        << " front_cost_ewma_ms=" << visual_budget.front_ms
-        << " down_cost_ewma_ms=" << visual_budget.down_ms
+        << " balanced_visual_budget=" << balanced_visual_budget
+        << " stereo_budget_skipped=" << stereo_budget_skipped
+        << " front_cost_ewma_ms=" << (balanced_visual_budget?balanced_budget.front_ms:visual_budget.front_ms)
+        << " down_cost_ewma_ms=" << (balanced_visual_budget?balanced_budget.down_ms:visual_budget.down_ms)
+        << " native_image_parallel=" << f.cfg.native_image_parallel
+        << " opencv_threads=" << cv::getNumThreads()
+        << " prune_reverse_lk=" << f.cfg.prune_reverse_lk
+        << " left_temporal_ms=" << s.camera_timing[0].temporal_ms
+        << " left_detect_ms=" << s.camera_timing[0].detect_ms
+        << " left_stereo_ms=" << s.camera_timing[0].stereo_ms
+        << " left_pnp_ms=" << s.camera_timing[0].pnp_ms
+        << " left_reverse_skipped=" << s.camera_timing[0].reverse_skipped
+        << " mono_temporal_ms=" << s.camera_timing[2].temporal_ms
+        << " mono_detect_ms=" << s.camera_timing[2].detect_ms
+        << " mono_reverse_skipped=" << s.camera_timing[2].reverse_skipped
         << " rolling_visual_evidence=" << f.cfg.rolling_visual_evidence
         << " clone_horizon=" << f.cfg.clone_horizon
         << " mono_track_ms=" << s.camera_track_ms[2]
@@ -1145,6 +1181,9 @@ public:
     cfg.rolling_visual_evidence = startupParam("vision.rolling_visual_evidence", false);
     cfg.clone_horizon = startupParam("vision.clone_horizon", .32);
     stereo_priority = startupParam("compute.stereo_priority", false);
+    balanced_visual_budget = startupParam("compute.balanced_visual_budget", false);
+    cfg.native_image_parallel = startupParam("compute.native_image_parallel", false);
+    cfg.prune_reverse_lk = startupParam("compute.prune_reverse_lk", false);
     cfg.parallel_lk = startupParam("compute.parallel_lk", false);
     parallel_rectify = startupParam("compute.parallel_rectify", false);
     cfg.refill_ratio = startupParam("compute.refill_ratio", 1.);
@@ -1166,6 +1205,8 @@ public:
       RCLCPP_WARN(get_logger(), "[COMPUTE] OpenMP unavailable; using serial visual jobs");
     cfg.vision_threads = 1;
 #endif
+    if(cfg.native_image_parallel && cfg.parallel_lk)
+      throw std::invalid_argument("native image parallel and manual LK partition are mutually exclusive");
     cv::setNumThreads(opencv_threads);
     max_visual_lag = std::llround(max_lag * 1e6);
     cfg.camera_enabled[0] = startupParam("enable.left", true);

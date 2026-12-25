@@ -1,8 +1,10 @@
+> 2026-12-25 更新：用户尚未交接 DeepSeek。先完成 P26-P 复核；后续接手时从用户确认的冻结 SHA 创建候选，而不是自行选未验收版本。
+
 # DeepSeek 后续工作：P27 ToF 融合与稳定性/性能
 
 ## 0. 前提和权限
 
-主设计/最终复核为 ChatGPT，DeepSeek 提交独立候选；用户做原始输入录包与台架验证。在 `p26r-stereo-priority-recovery` 的明确 SHA 上建 `deepseek/p27-tof-<topic>`，不要改写/合并任何既有分支。先读 AGENTS、README、ALGORITHM、TESTS、DEVELOPMENT_HANDOFF、P26/P26R review。**P26-R 尚未完成真机复测，不能称其已通过或把 ToF 加上后掩盖视觉退化。** 先独立评估并保留 P26-R 作为 ToF-off 基线。无权限更改实物标定、飞控、不擅自下载依赖、不直接闭环飞行。
+主设计/最终复核为 ChatGPT，DeepSeek 提交独立候选；用户做原始输入录包与台架验证。在 `p26r-stereo-priority-recovery` 的明确 SHA 上建 `deepseek/p27-tof-<topic>`，不要改写/合并任何既有分支。先读 AGENTS、README、ALGORITHM、TESTS、DEVELOPMENT_HANDOFF、P26/P26R review。**P26-R 已完成同包回放，LOST 消失但下视严重饥饿、位置/yaw 仍偏；P26-P 是尚待 A7Z 实测的后续候选。当前不要宣称已通过或把 ToF 加上后掩盖视觉退化。** 先独立评估并保留 P26-R 作为 ToF-off 基线。无权限更改实物标定、飞控、不擅自下载依赖、不直接闭环飞行。
 
 ## 1. 现状与风险
 
@@ -26,8 +28,8 @@
 4. 使用真实采集时间、有界队列，处理过期/丢失 ToF。用创新门限、有限值、有效 zone 数、空间分布、残差、法线可观性与持续一致性门控；无地面或超量程只拒绝 ToF，前双目和 IMU 继续。ToF 有效但视觉失效时只能约束可观分量，不能把 health 标成完整 TRACKING。
 5. 保持 P26-R 关闭 ToF 时逐样本回归不变；ToF enable 配置仅在上述测试完备后解除 batch_gauge guard，新增明确模式/参数。异常关断/恢复不得直接 reset odom、不允许隐藏 LOST。
 6. 禁止复用同一观测组：ToF 图像辅助视觉点深度时，必须说明与 plane/height 的相关性和联合更新；MSCKF pixel 只能一次消费；PnP 仅作独立证据和 bias 守护，不重复作姿态测量。
-7. 本阶段优先 ESKF。因子图不是天然更准确：仅在正确 ESKF baseline 及量化瓶颈明确后设计固定滞后优化（相机/IMU/ToF factor、先验边缘化、gauge、失效隔离与算力上限）。必须独立分支比较，不能把实时性未验的全窗口求解替换主后端。 
-   
+7. 本阶段优先 ESKF。因子图不是天然更准确：仅在正确 ESKF baseline 及量化瓶颈明确后设计固定滞后优化（相机/IMU/ToF factor、先验边缘化、gauge、失效隔离与算力上限）。必须独立分支比较，不能把实时性未验的全窗口求解替换主后端。
+
 ### P27.2：下视+ToF 协同与冲击验证
 
 允许通过相对地面几何将有质量的下视像素变成 metric 约束，但严格核实与共享 ToF plane 的联合 covariance；非平面换面与纹理缺失时优雅降级。IMU 削顶保留原 axis mask、impact state、真实 covariance 传播；独立视觉/ToF 观测可帮助恢复可观分量，不能伪造从饱和 IMU 得到的丢失运动。出现不可观状态须保持诚实不确定性，不保证任何冲击必不发散。目标稳定性与精度、延迟有量化置信证据。

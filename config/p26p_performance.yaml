@@ -1,0 +1,14 @@
+# Load after calibrated P25-A, P26 three_camera, P26-R stability.
+# No change to calibration, geometry gates, pixel sigma, gauge or health.
+raviro:
+  ros__parameters:
+    compute:
+      balanced_visual_budget: true
+      native_image_parallel: false
+      prune_reverse_lk: true
+      opencv_threads: 1
+      vision_threads: 3
+      parallel_lk: false
+      mono_min_period_ms: 90.0
+      # A7Z separate ablation: native_image_parallel=true, opencv_threads=3.
+      # Native three-thread backend was slower on the host, not a default win.

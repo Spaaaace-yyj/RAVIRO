@@ -122,10 +122,13 @@ bool Estimator::promote(const Track &tr) {
     gauge_post = (H*prior.activeGaugeBasis()).norm();
   double nis = std::numeric_limits<double>::quiet_NaN();
   const bool applied = visualUpdate(prior,H,rp.tail(rows),cfg.pixel_sigma,&nis);
-  if (cfg.diagnostic_ledger && applied)
+  if (cfg.diagnostic_ledger && applied) {
+    uint32_t cameras=0;
+    for(const auto &sample:tr) cameras|=diagnosticCameraFlag(sample.camera);
     recordDiagnostic(EventKind::kLandmarkPromote, before, prior, 0., nis,
                      rp.tail(rows).norm(), uint32_t(rows),
-                     kDiagnosticFlagAccepted, gauge_raw, gauge_post);
+                     kDiagnosticFlagAccepted|cameras, gauge_raw, gauge_post);
+  }
   if(applied) acceptVisualEvidence(tr.id,tr.back().t);
   stats.map_added++;
   return true;
@@ -170,7 +173,7 @@ bool Estimator::observeLandmark(const Track &tr) {
     const bool applied = visualUpdate(prior,H,r,sigma,&nis);
     if (cfg.diagnostic_ledger && applied)
       recordDiagnostic(EventKind::kLandmarkObserve, before, prior, 0., nis,
-                       r.norm(), 2, kDiagnosticFlagAccepted, gauge_raw, gauge_post);
+                       r.norm(), 2, kDiagnosticFlagAccepted|diagnosticCameraFlag(u.camera), gauge_raw, gauge_post);
     if (!applied) continue;
     used++;
     stereo |= u.camera != prior.landmarks[id].camera;

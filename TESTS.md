@@ -3,6 +3,9 @@
 验证对象为 [33d2e23](https://github.com/Spaaaace-yyj/RAVIRO/commit/33d2e23a26fab67ab4b38f666f2e47615e00dae6) 的算法，仿真固定在 [b1201b2](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/commit/b1201b22187ac33f42a978eaba3714e63b17e3ca)。仿真代码作为测试依赖，正常构建节点不需要链接 MuJoCo。
 
 
+## P26-P 性能/公平预算回归（2026-12-25）
+新增 `p26p_budget_pixel_equivalence`、`p26p_sparse_camera`、`p26p_total_occlusion`；`p26p_test --bench` 比较640x480反向LK压缩/原生3线程。实际结果及未测试范围见 [P26-P review](docs/reviews/P26P_20261225.md)。ROS 参数 transport 用例扩展，A7Z 待测。
+
 ## P26-R 稳定性回归（2026-12-25）
 新增 CTest `visual_budget_evidence_p26r`、`sparse_three_camera_p26r` 及 ROS 配置测试。运行 `ctest --test-dir build --output-on-failure -R 'p26|p25r'`。实际测试/限制及同包评估见 [P26-R review](docs/reviews/P26R_20261225.md)；不将模拟调度等同实机性能。ToF 矩阵详见 [TOF_HANDOFF](docs/TOF_HANDOFF.md)。
 

@@ -20,7 +20,7 @@ static std::vector<cv::Mat> pyramid(const cv::Mat &img) {
 }
 static std::vector<uchar> flowSerial(const std::vector<cv::Mat> &a,
                                const std::vector<cv::Mat> &b,
-                               const Points &p, Points &q, const Points *seed = nullptr) {
+                               const Points &p, Points &q, const Points *seed, bool prune, bool stereo, unsigned &skipped) {
   Points back;
   std::vector<uchar> ok, reverse;
   std::vector<float> err, err2;
@@ -29,14 +29,43 @@ static std::vector<uchar> flowSerial(const std::vector<cv::Mat> &a,
   cv::calcOpticalFlowPyrLK(a, b, p, q, ok, err, {19, 19}, level,
                          cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,30,.01),
                          seed?cv::OPTFLOW_USE_INITIAL_FLOW:0);
-  if(seed) back=p;
-  cv::calcOpticalFlowPyrLK(b, a, q, back, reverse, err2, {19, 19}, level,
-                         cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,30,.01),
-                         seed?cv::OPTFLOW_USE_INITIAL_FLOW:0);
-  for (size_t i = 0; i < p.size(); i++)
-    ok[i] = ok[i] && reverse[i] && cv::norm(p[i] - back[i]) < .8 &&
-            err[i] < 24 && q[i].x >= 4 && q[i].y >= 4 && q[i].x < b[0].cols - 4 &&
-            q[i].y < b[0].rows - 4;
+  const auto forward_valid=[&](size_t i) {
+    return ok[i] && err[i]<24 && q[i].x>=4 && q[i].y>=4 &&
+      q[i].x<b[0].cols-4 && q[i].y<b[0].rows-4 &&
+      (!stereo || (std::abs(p[i].y-q[i].y)<.9 &&
+                   p[i].x-q[i].x>.65 && p[i].x-q[i].x<.35*a[0].cols));
+  };
+  if(prune) {
+    // Backward LK is independent for each point. A rejected forward point
+    // (including the unchanged rectified stereo gate) can never be accepted
+    // after a backward pass. Compact only these known-valid candidates,
+    // retaining their original index and seed. No relaxed thresholds.
+    Points candidates;
+    std::vector<size_t> ids;
+    candidates.reserve(p.size()); ids.reserve(p.size());
+    for(size_t i=0;i<p.size();++i)
+      if(forward_valid(i)) {
+        candidates.push_back(q[i]); ids.push_back(i);
+        if(seed) back.push_back(p[i]);
+      }
+    skipped+=unsigned(p.size()-ids.size());
+    std::fill(ok.begin(),ok.end(),uchar(0));
+    if(!ids.empty()) {
+      cv::calcOpticalFlowPyrLK(b,a,candidates,back,reverse,err2,{19,19},level,
+          cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,30,.01),
+          seed?cv::OPTFLOW_USE_INITIAL_FLOW:0);
+      for(size_t j=0;j<ids.size();++j)
+        ok[ids[j]]=reverse[j] && cv::norm(p[ids[j]]-back[j])<.8;
+    }
+  } else {
+    if(seed) back=p;
+    cv::calcOpticalFlowPyrLK(b, a, q, back, reverse, err2, {19, 19}, level,
+                           cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,30,.01),
+                           seed?cv::OPTFLOW_USE_INITIAL_FLOW:0);
+    for(size_t i=0;i<p.size();++i)
+      ok[i]=ok[i] && reverse[i] && cv::norm(p[i]-back[i])<.8 &&
+          err[i]<24 && q[i].x>=4 && q[i].y>=4 && q[i].x<b[0].cols-4 && q[i].y<b[0].rows-4;
+  }
   return ok;
 }
 // LK operates independently per point. Each lane owns its output and reads
@@ -45,20 +74,22 @@ static std::vector<uchar> flowSerial(const std::vector<cv::Mat> &a,
 static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
                                const std::vector<cv::Mat> &b,
                                const Points &p, Points &q, const Points *seed,
-                               int threads) {
+                               int threads, bool prune, bool stereo, unsigned &skipped) {
   const int jobs = std::min(threads, std::max(1, int(p.size()/32)));
-  if (jobs == 1) return flowSerial(a,b,p,q,seed);
+  if (jobs == 1) return flowSerial(a,b,p,q,seed,prune,stereo,skipped);
   q.resize(p.size());
   std::vector<uchar> valid(p.size());
+  std::vector<unsigned> lane_skipped(jobs);
   parallelFor(jobs,threads,[&](int lane) {
     const size_t start=p.size()*lane/jobs, end=p.size()*(lane+1)/jobs;
     const Points points(p.begin()+start,p.begin()+end);
     Points out, initial;
     if(seed) initial.assign(seed->begin()+start,seed->begin()+end);
-    auto ok=flowSerial(a,b,points,out,seed?&initial:nullptr);
+    auto ok=flowSerial(a,b,points,out,seed?&initial:nullptr,prune,stereo,lane_skipped[lane]);
     std::copy(out.begin(),out.end(),q.begin()+start);
     std::copy(ok.begin(),ok.end(),valid.begin()+start);
   });
+  for(auto count:lane_skipped) skipped+=count;
   return valid;
 }
 // Independent metric PnP from PREVIOUS stereo depths and current left
@@ -121,7 +152,10 @@ static void stereoRotation(const Camera &c,const Camera &right,
 void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
                      const std::vector<cv::Mat> &right_pyramid, int limit,
                      std::vector<Track> &done,const Camera *camera,
-                     const Camera *right,const R *prediction,int lk_threads,double refill_ratio) {
+                     const Camera *right,const R *prediction,int lk_threads,double refill_ratio,bool prune_reverse) {
+  using Clock=std::chrono::steady_clock;
+  auto elapsed=[](Clock::time_point start){return std::chrono::duration<double,std::milli>(Clock::now()-start).count();};
+  timing={};
   rotation=RotationEvidence{};
   rotation.from=stamp; rotation.to=time;
   if (current_pyramid.empty())
@@ -151,10 +185,13 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
         seed.push_back(pred);
       }
     }
-    auto ok = flow(last_pyramid, current_pyramid, p, q,seed.empty()?nullptr:&seed,lk_threads);
+    const auto temporal_begin=Clock::now();
+    auto ok = flow(last_pyramid, current_pyramid, p, q,seed.empty()?nullptr:&seed,lk_threads,
+        prune_reverse,false,timing.reverse_skipped);
     // A stale or clipped prediction must not destroy otherwise valid tracks.
     if(!seed.empty() && std::count(ok.begin(),ok.end(),uchar(1))<.65*p.size())
-      ok=flow(last_pyramid,current_pyramid,p,q,nullptr,lk_threads);
+      ok=flow(last_pyramid,current_pyramid,p,q,nullptr,lk_threads,prune_reverse,false,timing.reverse_skipped);
+    timing.temporal_ms=elapsed(temporal_begin);
     std::vector<double> displacement;
     for(size_t i=0;i<p.size();++i)if(ok[i])displacement.push_back(cv::norm(p[i]-q[i]));
     rotation.matches=int(displacement.size());
@@ -163,8 +200,10 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
       rotation.flow=displacement[displacement.size()/2];
     }
     if(camera && right && id==0) {
+      const auto pnp_begin=Clock::now();
       try { stereoRotation(*camera,*right,tracks,p,q,ok,rotation); }
       catch(const cv::Exception &) { rotation.valid=false; }
+      timing.pnp_ms=elapsed(pnp_begin);
     }
     for (size_t i = 0; i < tracks.size(); i++) {
       auto &tr = tracks[i];
@@ -180,6 +219,7 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
       done.push_back(std::move(tr));
   tracks.swap(good);
   if (int(tracks.size()) < int(std::ceil(refill_ratio*limit))) {
+    const auto detect_begin=Clock::now();
     // Only allocate/paint a full-frame detection mask when replenishment
     // actually runs. Temporal tracks have the same current pixels/order.
     cv::Mat mask(img.size(), CV_8U, cv::Scalar(255));
@@ -191,16 +231,19 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
       tr.id = (++next_id) * 3 + id;
       tracks.push_back(std::move(tr));
     }
+    timing.detect_ms=elapsed(detect_begin);
   }
   if (!tracks.empty() && !right_pyramid.empty() && right_pyramid[0].size() == img.size()) {
+    const auto stereo_begin=Clock::now();
     p.clear();
     for (auto &tr : tracks)
       p.push_back(tr.back().pixel);
-    auto ok = flow(current_pyramid, right_pyramid, p, q,nullptr,lk_threads);
+    auto ok = flow(current_pyramid, right_pyramid, p, q,nullptr,lk_threads,prune_reverse,true,timing.reverse_skipped);
     for (size_t i = 0; i < p.size(); i++)
       if (ok[i] && std::abs(p[i].y - q[i].y) < .9 && p[i].x - q[i].x > .65 &&
           p[i].x - q[i].x < .35 * img.cols)
         tracks[i].push_back({time, 1, q[i]});
+    timing.stereo_ms=elapsed(stereo_begin);
   }
   last = current_pyramid[0];
   last_pyramid = current_pyramid;
@@ -367,7 +410,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
   for (int i=0; i<3; ++i)
     if (!usable[i].empty()) active_cameras[live_cameras++] = i;
   const auto pyramid_start = Clock::now();
-  parallelFor(live_cameras, cfg.vision_threads, [&](int job) {
+  imageParallelFor(live_cameras, cfg.vision_threads,cfg.native_image_parallel,[&](int job) {
     const int i = active_cameras[job];
     pyramids[i] = pyramid(usable[i]);
   });
@@ -386,12 +429,13 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
                      cfg.featureLimit(i), finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
                      cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed,
                      cfg.parallel_lk && (!parallel_tracking || i==1)?cfg.vision_threads:1,
-                     cfg.refill_ratio);
+                     cfg.refill_ratio,cfg.prune_reverse_lk);
+      stats.camera_timing[i]=front[i].timing;
       stats.camera_track_ms[i]=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
   };
   if (parallel_tracking)
-    parallelFor(2, cfg.vision_threads, [&](int job) { track(job * 2); });
+    imageParallelFor(2, cfg.vision_threads,cfg.native_image_parallel,[&](int job) { track(job * 2); });
   for (int i = 0; i < 3; i++) {
     auto &f = front[i];
     if (!usable[i].empty())

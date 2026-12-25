@@ -76,13 +76,20 @@ struct Result {
       mono_fused=0, front_frames=0, max_clones=0, max_mono_landmarks=0;
   double yaw=0, max_yaw=0, closure=0, rmse=0, trace=0, p95_ms=0;
 };
-Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false) {
+Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true) {
   Config cfg=configuration(down);cfg.refill_ratio=refill;
   if(stability) {
     cfg.retain_short_tracks=cfg.rolling_visual_evidence=true;
     cfg.clone_horizon=.45;cfg.mono_features=60;cfg.parallel_lk=false;
   }
+  if(performance) {
+    cfg.native_image_parallel=native;cfg.prune_reverse_lk=true;
+    cfg.parallel_lk=false;
+    cfg.diagnostic_ledger=true;cfg.diagnostic_record_imu=false;
+    cv::setNumThreads(native?3:1);
+  }
   Estimator e(cfg); setup(e);
+  std::vector<DiagnosticEvent> events; unsigned front_events=0,down_events=0,mixed_events=0;
   Room room;cv::RNG rng(123);Result r;
   double ref_yaw=0.,ss=0.;int n=0; std::vector<double> times;
   using Clock=std::chrono::steady_clock;
@@ -108,6 +115,17 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     if(mono_tick) frames[2]=down_blind?cv::Mat::zeros(240,320,CV_8U):room.image(p,e.cam[2]);
     if(stereo_tick||mono_tick) {
       auto start=Clock::now();e.images(t,frames);
+      if(performance) {
+        e.diagnostics.drain(events);
+        for(const auto &event:events) {
+          if(event.kind<4||event.kind>6) continue;
+          const unsigned mask=(event.flags>>8)&7;
+          check(mask!=0,"accepted visual event camera mask");
+          if((mask&3)&&(mask&4))mixed_events++;
+          else if(mask&4)down_events++;
+          else front_events++;
+        }
+      }
       times.push_back(std::chrono::duration<double,std::milli>(Clock::now()-start).count());
       if(front_blind && t>8.65 && mono_tick && e.stats.visual_by_camera[2]>0)++r.down_only_updates;
       if(down_blind && stereo_tick && e.stats.visual_by_camera[0]>0)++r.front_only_updates;
@@ -129,6 +147,10 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
   check(solver.info()==Eigen::Success&&solver.eigenvalues().minCoeff()>-1e-8,"posterior PSD");
   check(r.max_clones<=e.cfg.window,"bounded clone budget");
   check(e.health()=="TRACKING"||e.health()=="DEGRADED","valid recovery after test");
+  if(performance) {
+    check(front_events>0 && down_events>0,"camera-attributed committed visual events");
+    std::cout<<"camera ledger events front/down/mixed="<<front_events<<"/"<<down_events<<"/"<<mixed_events<<"\n";
+  }
   if(down) {
     check(r.mono_fused>100,"independent mono pixels actually accepted");
     check(r.max_mono_landmarks<=e.cfg.mono_landmarks,"mono landmark quota");
@@ -137,7 +159,7 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     if(occlusion)check(r.down_only_updates>5&&r.front_only_updates>5,"each camera contributes during other occlusion");
   }
   std::cout<<"P26 down="<<down<<" occlusion="<<occlusion<<" refill="<<refill<<" yaw="<<r.yaw<<" max_yaw="<<r.max_yaw
-   <<" both_blind="<<both_blind<<" stability="<<stability<<" closure="<<r.closure<<" rmse="<<r.rmse<<" max_trace="<<r.trace<<" lost_ticks="<<r.lost
+   <<" native="<<(performance&&native)<<" performance="<<performance<<" both_blind="<<both_blind<<" stability="<<stability<<" closure="<<r.closure<<" rmse="<<r.rmse<<" max_trace="<<r.trace<<" lost_ticks="<<r.lost
    <<" mono_frames="<<r.mono_frames<<" mono_fused="<<r.mono_fused<<" front_frames="<<r.front_frames
    <<" mono_only_updates="<<r.down_only_updates<<" front_only_updates="<<r.front_only_updates
    <<" clones="<<r.max_clones<<" mono_landmarks="<<r.max_mono_landmarks<<" batch_p95_ms="<<r.p95_ms<<std::endl;
@@ -189,6 +211,9 @@ int main(int argc,char**argv) {
   try {
     if(argc>1&&std::string(argv[1])=="--bench"){flowTest(true);return 0;}
     if(argc>1&&std::string(argv[1])=="--refill"){replay(true,false,.85);return 0;}
+    if(argc>1&&std::string(argv[1])=="--performance-default"){replay(true,true,1.,true,false,true,false);return 0;}
+    if(argc>1&&std::string(argv[1])=="--performance"){replay(true,true,1.,true,false,true);return 0;}
+    if(argc>1&&std::string(argv[1])=="--performance-blind"){replay(true,true,1.,true,true,true);return 0;}
     if(argc>1&&std::string(argv[1])=="--blind"){replay(true,true,1.,true,true);return 0;}
     if(argc>1&&std::string(argv[1])=="--stability"){replay(true,true,1.,true);return 0;}
     flowTest(false);

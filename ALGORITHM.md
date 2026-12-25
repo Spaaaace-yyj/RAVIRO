@@ -191,3 +191,7 @@ $$
 
 ## P26-R：异步观测健康与预算（候选）
 状态方程、gauge 及批次更新数学保持 P25-R。独立相机的采样间隔不等同融合时钟；到达的图像本身不是有效观测。仅以实际应用的 MSCKF/相关 landmark 观测（含晋升时独立残差）刷新 rolling evidence。取最近 0.12 s 的不同 track ID，>=5 才更新 visual timestamp 为真实最新观察时刻；不改变 stereo metric 或 health 阈值。不桥接丢失 clone，短轨只在有界窗口内等待实际时间点。预算按前向完整双目服务时间和下视独立批次 EWMA 控制 down admission，保持原始测量时间与硬丢弃条件。下视独立 tick 不应冒充无效前视旋转测量；真实遮挡/缺口仍使 guard 失效。详见 docs/reviews/P26R_20261225.md。ToF/平面 gauge 的下一步数学及测试要求见 docs/TOF_HANDOFF.md，不直接启用尚不兼容的 batch gauge+ToF。
+
+
+## P26-P：前端纯计算与调度候选
+反向 LK 的候选集合为原正向校验及 stereo epipolar gates 的交集；仅已不可能通过原最终门限的点不再计算反向，保留有效点和原图像时间戳。OpenCV 内部并行与独立图像 job 共用 OpenCV bounded team，因子 OpenMP 属于独立 phase。公平预算按两路服务时间 EWMA 保留前双目与下视 deadline，不牺牲真实健康或改变联合状态方程；硬 stale 不变。ledger v3 flags bits 8–10 标记真实视觉残差来源；混合 batch 的实际旋转修正不能拆成彼此独立的相机修正。详见 docs/reviews/P26P_20261225.md。

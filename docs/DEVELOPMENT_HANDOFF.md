@@ -3,7 +3,10 @@
 更新：2026-12-23（北京时间）。适用对象：接手开发的 DeepSeek/其他 AI、实测负责人杨昱杰，以及回归审查的 ChatGPT。**先读本文件、[AGENTS.md](../AGENTS.md)、[ALGORITHM.md](../ALGORITHM.md)、[TESTS.md](../TESTS.md)，再改代码。**
 
 
-## 最新接手入口 — P26-R（2026-12-25）
+## 最新接手入口 — P26-P（2026-12-25）
+先复测 [P26-P](reviews/P26P_20261225.md)：P26-R 同包 LOST 消失，但下视显著饥饿/yaw 仍偏。P26-P 是独立性能候选；未完成 A7Z/ROS 实测前不作为 DeepSeek 已验收基线。ToF 仍按原交接原则，冻结最新经用户认可的 SHA 后才开始接手。
+
+## 历史接手入口 — P26-R（2026-12-25）
 - [P26-R 实测分析、修复及启动](reviews/P26R_20261225.md)：独立分支 `p26r-stereo-priority-recovery`，不覆盖 P26。待真实原始数据回放及 A7Z 共载验证，不放松 LOST 门限。
 - DeepSeek 后续仅在独立候选分支工作：[ToF 开发、优化、测试交接](TOF_HANDOFF.md)；[复制提示词](DEEPSEEK_PROMPT.md)。先处理量测模型/gauge/正确性，再融合；禁止简单开启冲突配置。
 

@@ -521,6 +521,7 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.mono_factor_reserve >= 0 && cfg.mono_factor_reserve < cfg.max_factor_tracks &&
         (cfg.mono_track_update_sec == -1. || (cfg.mono_track_update_sec >= .06 && cfg.mono_track_update_sec <= .27)) &&
         cfg.vision_threads >= 1 && cfg.vision_threads <= 8 &&
+        (!cfg.native_image_parallel || !cfg.parallel_lk) &&
         cfg.refill_ratio >= .5 && cfg.refill_ratio <= 1. &&
         cfg.diagnostic_capacity >= 64 && cfg.diagnostic_capacity <= 1000000))
     throw std::invalid_argument("invalid estimator configuration");
