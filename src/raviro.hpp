@@ -42,6 +42,8 @@ struct Config {
   // P25: transport one initialized unobservable basis through actual state
   // transformations instead of forcing the covariance to a new gauge.
   bool transported_gauge = false;
+  // P25-R: constrain both MSCKF passes in the current batch prior only.
+  bool batch_gauge = false;
   bool fixed_linearization = false; // one MSCKF update about the batch prior
   bool gauge_reset = true;
   // P24-D: landmark H has an exact gauge nullspace (measured |H*N| ~1e-11).
@@ -211,6 +213,7 @@ struct Stats {
   int mask = 0, scale_source = 0; // 0=none, 1=stereo, 2=plane+vision
   double visual = -100, metric = -100, tof = -100, imu = -100, event = -100;
 };
+struct HealthReport { const char *state; const char *reason; };
 struct Estimator {
   explicit Estimator(Config config = {});
   Config cfg;
@@ -238,8 +241,16 @@ struct Estimator {
                         double gauge_post = std::numeric_limits<double>::quiet_NaN());
 
   void range(double, const cv::Mat &);
-  void images(double, const std::array<cv::Mat, 3> &);
-  std::string health() const;
+  // Optional debug output is computed only for requested cameras, on the
+  // estimator worker. mask bits 0..2 request single eyes, bit 3 stereo montage.
+  struct FrontendDebug {
+    std::array<cv::Mat,3> eyes;
+    cv::Mat stereo;
+  };
+  void images(double, const std::array<cv::Mat, 3> &, unsigned debug_mask = 0);
+  FrontendDebug debug_images; // bounded to latest requested frame; no fusion input
+  HealthReport healthReport() const;
+  std::string health() const { return healthReport().state; }
 
 private:
   friend struct P25TestAccess;

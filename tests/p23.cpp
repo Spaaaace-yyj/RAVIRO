@@ -82,8 +82,8 @@ void guard_test() {
   std::cout<<"P23 raw rotation Jacobian, slow yaw rejection, bias gate and covariance passed\n";
 }
 constexpr double pi=3.14159265358979323846;
-Pose truth(double t) {
-  const double u=std::clamp((t-3.)/10.,0.,2.);
+Pose truth(double t,int loops=2) {
+  const double u=std::clamp((t-3.)/10.,0.,double(loops));
   const double theta=2*pi*u-std::sin(2*pi*u);
   Pose p;
   p.p=V(.9*std::sin(theta),.9*(1-std::cos(theta)),0.);
@@ -120,8 +120,8 @@ struct Room {
     return out;
   }
 };
-struct Result { double yaw=0., max_yaw=0., closure=0., rmse=0., ms=0., vision_p95=0., imu_ms=0.; int lost=0,fused=0,n=0, pnp=0, statics=0; };
-Result replay(bool p23,int p25_mode=0) {
+struct Result { double yaw=0., max_yaw=0., closure=0., rmse=0., ms=0., vision_p95=0., imu_ms=0., max_pos_cov=0.; int lost=0,fused=0,n=0, pnp=0, statics=0; };
+Result replay(bool p23,int p25_mode=0,bool long_run=false) {
   Config c;
   c.hybrid_imu=true;c.persistent_vision=true;c.visual_innovation_gate=true;
   c.camera_enabled[2]=false;c.tof_enabled=false;c.features=90;c.window=10;
@@ -130,8 +130,9 @@ Result replay(bool p23,int p25_mode=0) {
   c.gyro_bias_static_sigma=.1;
   if (p25_mode) {
     c.gauge_reset_landmarks=false;
-    c.transported_gauge=p25_mode>=2;
-    c.gauge_reset_msckf=!c.transported_gauge;
+    c.transported_gauge=p25_mode==2 || p25_mode==3;
+    c.batch_gauge=p25_mode==4;
+    c.gauge_reset_msckf=!c.transported_gauge && !c.batch_gauge;
     c.fixed_linearization=p25_mode==3;
   }
   Estimator e(c);
@@ -145,9 +146,11 @@ Result replay(bool p23,int p25_mode=0) {
   auto begin=std::chrono::steady_clock::now();
   double square=0.,ref_yaw=0.;
   std::vector<double> vision_ms;
-  for(int i=0;i<=5200;++i) {
+  double max_pos_cov=0.,max_gauge_velocity_error=0.,first_lost=-1.;
+  const int loops=long_run?7:2;
+  for(int i=0;i<=(long_run?16000:5200);++i) {
     const double t=.005*i,eps=1e-4;
-    const Pose p=truth(t),a=truth(t-eps),b=truth(t+eps);
+    const Pose p=truth(t,loops),a=truth(t-eps,loops),b=truth(t+eps,loops);
     Eigen::AngleAxisd d(a.rot.transpose()*b.rot);
     V w=d.axis()*d.angle()/(2*eps)+V(.002,-.001,.003+.0015*std::clamp((t-3.)/20.,0.,1.));
     V f=p.rot.transpose()*((b.p-2*p.p+a.p)/(eps*eps)+9.81*V::UnitZ())+V(.015,-.02,.01);
@@ -155,9 +158,12 @@ Result replay(bool p23,int p25_mode=0) {
     auto phase=std::chrono::steady_clock::now();
     e.imu(t,w,f);
     res.imu_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-phase).count();
-    if(i%8) continue;
+    if(long_run ? i%12!=0 : i%8!=0) continue;
+    // Deterministic irregular skipped frames and short all-eye occlusions.
+    if(long_run && (i/12)%17==8)continue;
     std::array<cv::Mat,3> frames{room.image(p,e.cam[0]),room.image(p,e.cam[1]),cv::Mat()};
-    if(t>12.5 && t<12.7)for(auto &im:frames)im=cv::Mat::zeros(im.size(),im.type());
+    if((t>12.5 && t<12.7) || (long_run && ((t>34.5 && t<34.85) || (t>52. && t<52.4))))
+      for(auto &im:frames)im=cv::Mat::zeros(im.size(),im.type());
     phase=std::chrono::steady_clock::now();
     e.images(t,frames);
     res.pnp+=e.stats.rotation.valid;res.statics=e.stats.zero_rate_updates;
@@ -170,17 +176,25 @@ Result replay(bool p23,int p25_mode=0) {
     res.closure=(e.output.x.p-p.p).norm();
     square+=res.closure*res.closure;
     ++res.n;res.lost+=e.health()=="LOST";res.fused+=e.stats.visual_tracks>=5;
+    max_pos_cov=std::max(max_pos_cov,e.output.P.block<3,3>(3,3).trace());
+    if(e.health()=="LOST" && first_lost<0.)first_lost=t;
+    if(e.output.transported_gauge && e.output.gauge_reference.rows()==e.output.P.rows())
+      max_gauge_velocity_error=std::max(max_gauge_velocity_error,
+        (e.output.gauge_reference.block<3,1>(6,3)-V::UnitZ().cross(e.output.x.v)).norm());
   }
   res.rmse=std::sqrt(square/res.n);
   res.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
   std::sort(vision_ms.begin(),vision_ms.end());
   res.vision_p95=vision_ms[size_t(.95*(vision_ms.size()-1))];
   psd(e.output);
+  res.max_pos_cov=max_pos_cov;
   std::cout<<"P23 room p25_mode="<<p25_mode<<" guard="<<p23<<" yaw_deg="<<res.yaw<<" max_yaw="<<res.max_yaw
            <<" closure_m="<<res.closure<<" rmse_m="<<res.rmse<<" lost="<<res.lost
            <<" fused="<<res.fused<<" wall_ms="<<res.ms<<" vision_p95_ms="<<res.vision_p95
-           <<" pnp="<<res.pnp<<" zero_rate_updates="<<res.statics<<" imu_total_ms="<<res.imu_ms<<std::endl;
-  check(e.scale&&res.fused>200&&res.lost==0&&res.rmse<.5&&res.max_yaw<12.,
+           <<" pnp="<<res.pnp<<" zero_rate_updates="<<res.statics<<" imu_total_ms="<<res.imu_ms
+           <<" max_pos_cov="<<max_pos_cov<<" first_lost="<<first_lost
+           <<" max_gauge_vel_mismatch="<<max_gauge_velocity_error<<std::endl;
+  if(!long_run)check(e.scale&&res.fused>200&&res.lost==0&&res.rmse<.5&&res.max_yaw<12.,
         "forward-room tracking and bounded yaw");
   if(p23&&!p25_mode)check(res.pnp>100&&res.statics>0&&res.max_yaw<3.,"exercise rotation geometry and stationary update with bounded yaw");
   return res;
@@ -188,7 +202,16 @@ Result replay(bool p23,int p25_mode=0) {
 }
 int main(int argc,char **argv) {
   cv::setNumThreads(1);
-  if (argc==2 && std::string(argv[1])=="--p25") {
+  if(argc==3 && std::string(argv[1])=="--p25r-long") {
+    const int mode=std::stoi(argv[2]);check(mode==1||mode==2||mode==4,"mode 1,2,4");
+    const auto result=replay(true,mode,true);
+    // The failed version and baseline are measured, not forced to pass.
+    if(mode==4)check(result.lost==0&&result.n>1000&&result.fused>600&&result.rmse<1.5&&
+                     result.max_yaw<15.&&result.max_pos_cov<.1,
+                     "long-run local gauge tracking/accuracy");
+  } else if (argc==2 && std::string(argv[1])=="--p25r") {
+    replay(true,4);
+  } else if (argc==2 && std::string(argv[1])=="--p25") {
     replay(true,1);replay(true,2);replay(true,3);
   } else {guard_test();replay(false);replay(true);}
 }

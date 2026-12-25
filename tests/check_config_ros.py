@@ -41,11 +41,12 @@ def stamp(message, frame, t):
 def run_case(node, mode):
     stereo = mode.startswith("stereo")
     yaml_intrinsics = mode.startswith("stereo_yaml")
-    p2 = mode.endswith(("_p2", "_p21", "_p22", "_p23", "_p25"))
-    p21 = mode.endswith(("_p21", "_p22", "_p23", "_p25"))
-    p22 = mode.endswith(("_p22", "_p23", "_p25"))
-    p23 = mode.endswith(("_p23", "_p25"))
+    p2 = mode.endswith(("_p2", "_p21", "_p22", "_p23", "_p25", "_p25r"))
+    p21 = mode.endswith(("_p21", "_p22", "_p23", "_p25", "_p25r"))
+    p22 = mode.endswith(("_p22", "_p23", "_p25", "_p25r"))
+    p23 = mode.endswith(("_p23", "_p25", "_p25r"))
     p25 = mode.endswith("_p25")
+    p25r = mode.endswith("_p25r")
     enabled = ("left", "right") if stereo else ("mono", "tof")
     params = {
         "use_sim_time": False, "publish_tf": False, "publish_prediction": False,
@@ -75,6 +76,11 @@ def run_case(node, mode):
         params.update({"vision.transported_gauge": True,
                        "vision.gauge_reset_landmarks": False,
                        "vision.gauge_reset_msckf": False})
+    if p25r:
+        params.update({"vision.batch_gauge": True,
+                       "vision.gauge_reset_landmarks": False,
+                       "vision.gauge_reset_msckf": False,
+                       "debug.images": True, "debug.image_hz": 5.})
     for label in ("left", "right", "mono", "tof"):
         params["enable." + label] = label in enabled
         params["frames." + label] = "test_" + label
@@ -99,6 +105,7 @@ def run_case(node, mode):
         params["extrinsics.T_imu_mono"] = down
         params["extrinsics.T_imu_tof"] = down
     status, odom, fast, fast_status = [], [], [], []
+    debug = []
     imu_stamps = set()
     subscribers = [
         node.create_subscription(String, "/raviro/status",
@@ -111,6 +118,9 @@ def run_case(node, mode):
                                      lambda m: fast.append(m), 10),
             node.create_subscription(String, "/raviro/prediction_status",
                                      lambda m: fast_status.append(m.data), 10)]
+    if p25r:
+        subscribers.append(node.create_subscription(Image, "/raviro/debug/stereo",
+                                                      lambda m: debug.append(m), qos_profile_sensor_data))
     pubs = {}
     imu = node.create_publisher(Imu, "/config_test/imu", qos_profile_sensor_data)
     for label in enabled:
@@ -217,6 +227,13 @@ def run_case(node, mode):
                 if p25:
                     assert any("transported_gauge=1" in s and "fixed_linearization=0" in s
                                for s in status)
+                if p25r:
+                    assert any("batch_gauge=1" in s and "transported_gauge=0" in s
+                               and "health_reason=" in s and "pos_variance_sum=" in s
+                               for s in status)
+                    assert debug, "no stereo debug image"
+                    assert all(m.encoding == "bgr8" and m.width == 640 and m.height == 240
+                               and m.step == 1920 and len(m.data) == 460800 for m in debug)
                 if p2:
                     assert len(fast) > 10, "fast prediction never initialized"
                     actual = [(m.header.stamp.sec,m.header.stamp.nanosec) for m in fast]
@@ -258,6 +275,7 @@ if __name__ == "__main__":
         run_case(node, "stereo_yaml_p22")
         run_case(node, "stereo_yaml_p23")
         run_case(node, "stereo_yaml_p25")
+        run_case(node, "stereo_yaml_p25r")
         run_case(node, "plane")
     finally:
         node.destroy_node()

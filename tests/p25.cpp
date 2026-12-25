@@ -19,8 +19,10 @@ void psd(const Estimate &e) {
   need(e.P.allFinite() && (e.P-e.P.transpose()).norm()<1e-8,"covariance finite symmetric");
   Eigen::SelfAdjointEigenSolver<M> eig(e.P);
   need(eig.info()==Eigen::Success&&eig.eigenvalues().minCoeff()>-1e-8,"covariance PSD");
-  need(e.gauge_reference.rows()==e.P.rows()&&e.gauge_reference.cols()==4,"gauge dimension");
-  need(Eigen::ColPivHouseholderQR<M>(e.gauge_reference).rank()==4,"four gauge dimensions");
+  if(e.transported_gauge) {
+    need(e.gauge_reference.rows()==e.P.rows()&&e.gauge_reference.cols()==4,"gauge dimension");
+    need(Eigen::ColPivHouseholderQR<M>(e.gauge_reference).rank()==4,"four gauge dimensions");
+  } else need(e.gauge_reference.size()==0,"no accumulated gauge basis in batch mode");
 }
 Config config(bool single=false) {
   Config c;
@@ -92,8 +94,10 @@ Sample sample(double t,int i,const Camera &c,const V &X,double g,bool pure) {
   const V q=c.rot.transpose()*(p.rot.transpose()*(X-p.p)-c.p);
   return {t,i,{float(c.fx*q.x()/q.z()+c.cx),float(c.fy*q.y()/q.z()+c.cy)}};
 }
-void testBatch(bool single,bool pure,double offset) {
-  Estimator e(config(single));e.cam[0]=camera(0);e.cam[1]=camera(1);
+void testBatch(bool single,bool pure,double offset,bool batch=false) {
+  Config c=config(single);
+  c.transported_gauge=!batch;c.batch_gauge=batch;
+  Estimator e(c);e.cam[0]=camera(0);e.cam[1]=camera(1);
   e.ready=e.scale=true;e.t=.2;
   const double g=offset*pi/180.;
   // A deliberately wrong relative yaw. Initialize the basis from this
@@ -105,7 +109,7 @@ void testBatch(bool single,bool pure,double offset) {
     e.prior.P.block<3,3>(0,0)+=.0025*R::Identity();
     e.prior.clone(t);
   }
-  e.prior.gauge_reference=e.prior.gaugeBasis(e.prior.x.p);
+  if(!batch)e.prior.gauge_reference=e.prior.gaugeBasis(e.prior.x.p);
   std::vector<Track> tracks;
   for(int k=0;k<24;++k) {
     const Pose last=truth(.2,g,pure);
@@ -125,7 +129,7 @@ void testBatch(bool single,bool pure,double offset) {
   need((e.prior.x.rot-before.x.rot).norm()>1e-7,"real state correction (not yaw lock)");
   const double rel=yaw(e.prior.poses.front().rot.transpose()*e.prior.poses.back().rot);
   const double global=yaw(e.prior.poses.back().rot);
-  std::cout<<"P25 mode single="<<single<<" pure="<<pure<<" offset="<<offset
+  std::cout<<"P25 mode batch="<<batch<<" single="<<single<<" pure="<<pure<<" offset="<<offset
            <<" raw="<<ev.gauge_residual<<" post="<<ev.gauge_post<<" yaw_rel="<<rel
            <<" yaw_global="<<global<<" NIS="<<ev.nis<<" rows="<<ev.h_rows<<std::endl;
   need(std::abs(rel-10.)<.8 && std::abs(global-(offset+10.))<.8,
@@ -179,5 +183,6 @@ int main() {
   try {
     testTransport();testLandmark();
     for (bool single:{false,true}) {testBatch(single,true,0.);testBatch(single,false,30.);}
+    testBatch(false,true,0.,true);testBatch(false,false,30.,true);
   } catch(const std::exception &e){std::cerr<<"P25 FAIL: "<<e.what()<<"\n";return 1;}
 }

@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <optional>
 #include <chrono>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -79,6 +80,37 @@ class Node : public rclcpp::Node {
   bool fast_enabled = false, last_fast_valid = false;
   int64_t last_fast_status = -1;
   rclcpp::Publisher<Status>::SharedPtr status;
+  std::array<rclcpp::Publisher<Image>::SharedPtr,4> debug_pub;
+  std::array<Tick::time_point,4> debug_last{};
+  double debug_hz = 5.;
+  unsigned requestedDebug() const {
+    unsigned mask=0;
+    const auto now=Tick::now();
+    for(int i=0;i<4;++i)
+      if(debug_pub[i] && (debug_pub[i]->get_subscription_count() ||
+                         debug_pub[i]->get_intra_process_subscription_count()) &&
+          std::chrono::duration<double>(now-debug_last[i]).count() >= 1./debug_hz)
+        mask|=1u<<i;
+    return mask;
+  }
+  void publishDebug(int64_t stamp,unsigned mask) {
+    for(int i=0;i<4;++i) {
+      if(!(mask&(1u<<i)))continue;
+      const cv::Mat &im=i<3?filter.debug_images.eyes[i]:filter.debug_images.stereo;
+      if(im.empty() || im.type()!=CV_8UC3)continue;
+      Image msg;
+      msg.header.stamp=rclcpp::Time(stamp);
+      // These images are rectified overlays, not camera-geometry inputs.
+      msg.header.frame_id=i<3?names[i]+"_raviro_debug":"raviro_stereo_debug";
+      msg.width=im.cols;msg.height=im.rows;msg.encoding="bgr8";
+      msg.is_bigendian=0;msg.step=3u*msg.width;
+      msg.data.resize(size_t(msg.step)*msg.height);
+      for(int row=0;row<im.rows;++row)
+        std::memcpy(msg.data.data()+size_t(row)*msg.step,im.ptr(row),msg.step);
+      debug_pub[i]->publish(std::move(msg));
+      debug_last[i]=Tick::now();
+    }
+  }
   rclcpp::Publisher<TF>::SharedPtr tf;
   // Only the estimator worker may access filter, calibration and reorder queue.
   // The ROS executor enqueues immutable shared messages, regardless of vision load.
@@ -615,8 +647,17 @@ class Node : public rclcpp::Node {
     }
     if (any) {
       auto began = Tick::now();
-      filter.images(time, frames);
+      const unsigned debug_mask=requestedDebug();
+      // A diagnostic failure must not reset or invalidate the estimator.
+      filter.images(time, frames,debug_mask);
       visual_ms = elapsed(began) * 1000;
+      if(debug_mask) {
+        try { publishDebug(stamp,debug_mask); }
+        catch(const std::exception &e) {
+          RCLCPP_WARN_THROTTLE(get_logger(),steady_clock_,3000,
+                               "[DEBUG] image publish failed: %s",e.what());
+        }
+      }
     }
     transitions();
     drainDiagnostics();
@@ -731,7 +772,23 @@ class Node : public rclcpp::Node {
     auto &f = filter;
     auto &s = f.stats;
     std::ostringstream out;
-    out << f.health() << " mode="
+    const auto health=f.healthReport();
+    const std::string health_state=health.state;
+    out << health.state << " health_reason=" << health.reason
+        << " pos_variance_sum=" << f.output.P.block<3,3>(3,3).trace()
+        << " pos_var_x=" << f.output.P(3,3)
+        << " pos_var_y=" << f.output.P(4,4)
+        << " pos_var_z=" << f.output.P(5,5)
+        << " visual_tracks=" << s.visual_tracks
+        << " visual_stereo=" << s.visual_stereo
+        << " visual_candidates=" << s.visual_candidates
+        << " features_left=" << s.features[0]
+        << " features_right=" << s.features[1]
+        << " features_mono=" << s.features[2]
+        << " blank_left=" << s.blank[0]
+        << " blank_right=" << s.blank[1]
+        << " blank_mono=" << s.blank[2]
+        << " mode="
         << (f.output.jump.size() ? "SUSPECTED_IMPACT"
             : f.t - s.event < .2 ? "RECOVERY"
                                  : "SMOOTH")
@@ -744,6 +801,7 @@ class Node : public rclcpp::Node {
         << " visual_dr=" << s.visual_dr
         << " gauge_consistency=" << f.cfg.gauge_consistency
         << " transported_gauge=" << f.cfg.transported_gauge
+        << " batch_gauge=" << f.cfg.batch_gauge
         << " fixed_linearization=" << f.cfg.fixed_linearization
         << " gyro_bias_gain=" << f.cfg.visual_gyro_bias_gain
         << " rotation_tracking=" << f.cfg.rotation_tracking
@@ -807,13 +865,20 @@ class Node : public rclcpp::Node {
         << " map_count=" << s.map_count << " map_added=" << s.map_added
         << " map_rejected=" << s.map_rejected
         << " retained_anchors=" << s.retained_anchors << " pose_valid="
-        << (f.health() == "TRACKING" || f.health() == "DEGRADED")
-        << " predicted=" << (f.health() == "COASTING" || f.health() == "LOST")
+        << (health_state == "TRACKING" || health_state == "DEGRADED")
+        << " predicted=" << (health_state == "COASTING" || health_state == "LOST")
         << " mono_used=" << s.visual_by_camera[2]
         << " age_left=" << f.t - s.camera_time[0]
         << " age_right=" << f.t - s.camera_time[1]
         << " age_mono=" << f.t - s.camera_time[2] << " age_imu=" << f.t - s.imu
         << " age_visual=" << f.t - s.visual << " age_tof=" << f.t - s.tof;
+    if (f.output.transported_gauge && f.output.gauge_reference.rows()==f.output.P.rows()) {
+      const auto &N=f.output.gauge_reference;
+      const V gravity=V::UnitZ();
+      out << " gauge_rot_mismatch=" << (N.block<3,1>(0,3)-f.output.x.rot.transpose()*gravity).norm()
+          << " gauge_vel_mismatch=" << (N.block<3,1>(6,3)-gravity.cross(f.output.x.v)).norm()
+          << " gauge_acc_mismatch=" << (N.block<3,1>(9,3)-gravity.cross(f.output.x.a)).norm();
+    }
     if (ledger_open)
       out << " ledger_written=" << ledger_written
           << " ledger_dropped=" << filter.diagnostics.dropped();
@@ -822,7 +887,7 @@ class Node : public rclcpp::Node {
     status->publish(st);
     if (!f.ready || !f.scale ||
         (!publish_prediction &&
-         (f.health() == "LOST" || f.health() == "COASTING")) ||
+         (health_state == "LOST" || health_state == "COASTING")) ||
         std::abs(f.t - stamp * 1e-9) > 1e-6)
       return;
     if (publishOdom(f.output, mounts.at(imu_frame), stamp, odom, true))
@@ -975,6 +1040,7 @@ public:
     cfg.gauge_consistency = startupParam("vision.gauge_consistency", false);
     cfg.gauge_projection = startupParam("vision.gauge_projection", true);
     cfg.transported_gauge = startupParam("vision.transported_gauge", false);
+    cfg.batch_gauge = startupParam("vision.batch_gauge", false);
     cfg.fixed_linearization = startupParam("vision.fixed_linearization", false);
     cfg.gauge_reset = startupParam("vision.gauge_reset", true);
     cfg.gauge_reset_landmarks = startupParam("vision.gauge_reset_landmarks", true);
@@ -1092,6 +1158,16 @@ public:
       throw std::invalid_argument("stereo tolerance must be smaller than reorder_ms");
     odom = create_publisher<Odom>("/raviro/odometry", 10);
     status = create_publisher<Status>("/raviro/status", 10);
+    const bool debug_enabled=startupParam("debug.images",false);
+    debug_hz=startupParam("debug.image_hz",5.);
+    if(!std::isfinite(debug_hz) || debug_hz<.1 || debug_hz>30.)
+      throw std::invalid_argument("debug.image_hz must be 0.1..30");
+    if(debug_enabled) {
+      for(int i=0;i<4;++i)
+        if(i<3 ? cfg.camera_enabled[i] : cfg.stereo_enabled())
+          debug_pub[i]=create_publisher<Image>(std::string("/raviro/debug/")+
+              (i<3?labels[i]:"stereo"),rclcpp::SensorDataQoS().keep_last(1));
+    }
     if (declare_parameter("publish_tf", true))
       tf = create_publisher<TF>("/tf", 50);
     auto sensor = rclcpp::SensorDataQoS().keep_last(12);

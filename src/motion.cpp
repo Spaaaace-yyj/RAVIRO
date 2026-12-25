@@ -524,6 +524,11 @@ Estimator::Estimator(Config c) : cfg(c) {
   if (cfg.transported_gauge && (!cfg.gauge_consistency || !cfg.gauge_projection ||
       !cfg.persistent_vision || !cfg.hybrid_imu || !cfg.stereo_enabled() || cfg.tof_enabled))
     throw std::invalid_argument("transported gauge requires persistent hybrid stereo and ToF disabled");
+  if (cfg.batch_gauge && (cfg.transported_gauge || !cfg.gauge_consistency ||
+      !cfg.gauge_projection || !cfg.hybrid_imu || !cfg.persistent_vision ||
+      !cfg.stereo_enabled() || cfg.tof_enabled ||
+      cfg.gauge_reset_landmarks || cfg.gauge_reset_msckf))
+    throw std::invalid_argument("batch gauge requires persistent hybrid stereo, ToF and legacy resets disabled");
   prior.transported_gauge = output.transported_gauge = cfg.transported_gauge;
   prior.gauge_consistency = output.gauge_consistency = cfg.gauge_consistency;
   prior.gauge_projection = output.gauge_projection = cfg.gauge_projection;
@@ -665,24 +670,30 @@ void Estimator::imu(double time, const V &g, const V &a) {
   }
   if (cfg.persistent_vision) output = prior;
 }
-std::string Estimator::health() const {
+HealthReport Estimator::healthReport() const {
   if (!ready || !scale)
-    return "INITIALIZING";
-  if (!output.P.allFinite() || output.P.block<3, 3>(3, 3).trace() > 1)
-    return "LOST";
+    return {"INITIALIZING", !ready ? "imu_initialization" : "metric_initialization"};
+  if (!output.P.allFinite())
+    return {"LOST", "nonfinite_covariance"};
+  if (output.P.block<3, 3>(3, 3).trace() > 1)
+    return {"LOST", "position_covariance_limit"};
   if (t - stats.visual > .6) {
     if (t - stats.visual <= 1.5 && t - stats.imu < .05 && stats.mask == 63)
-      return "COASTING";
-    return "LOST";
+      return {"COASTING", "visual_stale"};
+    return {"LOST", "visual_stale"};
   }
   for (int i = 0; i < 3; ++i)
     if (cfg.camera_enabled[i] && t - stats.camera_time[i] > .15)
-      return "DEGRADED";
+      return {"DEGRADED", "camera_stale"};
   double metric = cfg.stereo_enabled() ? stats.metric : stats.plane_metric;
-  if (stats.mask != 63 || t - stats.visual > .12 || t - metric > .3 ||
-      t - stats.imu > .05 || (cfg.tof_enabled && t - stats.tof > .25) ||
-      output.jump.size() || t - stats.event < .2)
-    return "DEGRADED";
-  return "TRACKING";
+  if (stats.mask != 63 || t - stats.imu > .05)
+    return {"DEGRADED", "imu_unhealthy"};
+  if (t - stats.visual > .12 || t - metric > .3)
+    return {"DEGRADED", "geometry_stale"};
+  if (cfg.tof_enabled && t - stats.tof > .25)
+    return {"DEGRADED", "range_stale"};
+  if (output.jump.size() || t - stats.event < .2)
+    return {"DEGRADED", "impact"};
+  return {"TRACKING", "ok"};
 }
 } // namespace raviro

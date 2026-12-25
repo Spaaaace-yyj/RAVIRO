@@ -171,6 +171,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   M H(rows, n);
   D z(rows);
   std::vector<uchar> accepted(tracks.size(), 1);
+  const bool consistent_batch = cfg.transported_gauge || cfg.batch_gauge;
   const int passes = cfg.fixed_linearization ? 1 : 2;
   for (int pass = 0; pass < passes; pass++) {
     const bool commit = pass == passes-1;
@@ -227,12 +228,12 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       }
       // z must be expressed in the prior error coordinates. Compute it
       // using the actual derivative; then project the measurement Jacobian.
-      // Preserve legacy behavior with transported_gauge=false for A/B.
-      if (cfg.transported_gauge)
+      // Preserve legacy behavior when both P25 gauge modes are disabled for A/B.
+      if (consistent_batch)
         result.z = r + J*delta;
       if (commit && cfg.diagnostic_ledger)
         result.gauge_raw = (J.middleCols(21,gauge_dim)*N).norm();
-      if (cfg.transported_gauge) {
+      if (consistent_batch) {
         M measured=J.middleCols(21,gauge_dim);
         projectGauge(measured,N);
         J.middleCols(21,gauge_dim)=measured;
@@ -249,7 +250,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         const M plus=(support.transpose()*support).ldlt().solve(support.transpose());
         measured-=(measured*support*plus).eval();
       }
-      if (!cfg.transported_gauge) result.z=r+J*delta;
+      if (!consistent_batch) result.z=r+J*delta;
       if (!pass && cfg.visual_innovation_gate) {
         M S = J * base.P * J.transpose();
         S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;

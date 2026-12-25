@@ -5,6 +5,9 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/calib3d.hpp>
 #include <limits>
+#include <unordered_set>
+#include <sstream>
+#include <iomanip>
 #include <opencv2/video/tracking.hpp>
 namespace raviro {
 using Points = std::vector<cv::Point2f>;
@@ -179,7 +182,68 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
   last_pyramid = current_pyramid;
   stamp = time;
 }
-void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
+namespace {
+struct DebugPoint {
+  cv::Point2f point, previous;
+  uint64_t id;
+  bool tracked, stereo, mapped;
+};
+struct StereoLink { cv::Point2f left, right; };
+void snapshotTrack(const Track &tr, double time, bool mapped,
+                   unsigned mask, std::array<std::vector<DebugPoint>,3> &points,
+                   std::vector<StereoLink> &links) {
+  const Sample *left=nullptr, *right=nullptr;
+  for (auto it=tr.rbegin(); it!=tr.rend() && it->t==time; ++it) {
+    if (it->camera==0) left=&*it;
+    if (it->camera==1) right=&*it;
+  }
+  const bool stereo=left && right;
+  if ((mask&8) && stereo) links.push_back({left->pixel,right->pixel});
+  for (auto it=tr.rbegin(); it!=tr.rend() && it->t==time; ++it) {
+    const int camera=it->camera;
+    if (!(mask&(1u<<camera)) && !((mask&8) && camera<2)) continue;
+    auto previous=std::find_if(it+1,tr.rend(),[&](const Sample &u){
+      return u.camera==camera && u.t<time;
+    });
+    const bool tracked=previous!=tr.rend();
+    points[camera].push_back({it->pixel,tracked?previous->pixel:it->pixel,
+                              tr.id,tracked,stereo,mapped});
+  }
+}
+void caption(cv::Mat &im,const std::string &text,int y) {
+  cv::putText(im,text,{7,y},cv::FONT_HERSHEY_SIMPLEX,.43,cv::Scalar(0,0,0),3,cv::LINE_AA);
+  cv::putText(im,text,{7,y},cv::FONT_HERSHEY_SIMPLEX,.43,cv::Scalar(255,255,255),1,cv::LINE_AA);
+}
+cv::Mat drawEye(const cv::Mat &frame,const std::vector<DebugPoint> &points,
+                const std::unordered_set<uint64_t> &rejected,
+                const std::string &label,const Stats &s,int camera,
+                const char *health,const char *reason,double pos_cov) {
+  if(frame.empty()) return {};
+  cv::Mat im;
+  cv::cvtColor(frame,im,cv::COLOR_GRAY2BGR);
+  int tracked=0,stereo=0,mapped=0,nreject=0;
+  for(const auto &p:points) {
+    const bool reject=rejected.count(p.id);
+    tracked+=p.tracked;stereo+=p.stereo;mapped+=p.mapped;nreject+=reject;
+    const cv::Scalar color=reject?cv::Scalar(0,0,255):
+      p.mapped?cv::Scalar(255,100,255):p.tracked?cv::Scalar(60,220,30):cv::Scalar(0,220,255);
+    if(p.tracked)cv::line(im,p.previous,p.point,color,1,cv::LINE_AA);
+    cv::circle(im,p.point,p.stereo?4:3,color,1,cv::LINE_AA);
+    if(reject)cv::drawMarker(im,p.point,color,cv::MARKER_TILTED_CROSS,9,1,cv::LINE_AA);
+    if(p.stereo)cv::circle(im,p.point,1,cv::Scalar(255,220,60),-1,cv::LINE_AA);
+  }
+  std::ostringstream top, middle, bottom;
+  top<<label<<" | "<<health<<" "<<reason;
+  middle<<"KLT "<<tracked<<" new "<<points.size()-tracked<<" stereo "<<stereo
+        <<" mapped "<<mapped<<" map-fail "<<nreject;
+  bottom<<"fused "<<s.visual_tracks<<" map "<<s.visual_map<<" Pxyz "<<std::fixed
+        <<std::setprecision(3)<<pos_cov<<" blank "<<s.blank[camera];
+  caption(im,top.str(),16);caption(im,middle.str(),32);caption(im,bottom.str(),48);
+  return im;
+}
+} // namespace
+void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsigned debug_mask) {
+  debug_images={};
   if (!ready)
     return;
   ++diag_frame_seq;
@@ -196,9 +260,15 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
   auto phase = Clock::now();
   auto elapsed_ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now()-phase).count(); };
   stats.tracking_ms = stats.map_ms = stats.factor_ms = 0;
+  std::array<std::vector<DebugPoint>,3> debug_points;
+  std::vector<StereoLink> debug_links;
+  std::unordered_set<uint64_t> debug_rejected;
   auto mapUpdate = [&](const Track &tr, bool is_promotion) {
     auto begin = Clock::now();
     bool ok = is_promotion ? promote(tr) : observeLandmark(tr);
+    // Promotion failures can legitimately become MSCKF factors. Red means
+    // existing map observation failed, not "all observations rejected".
+    if (debug_mask && !is_promotion && !ok) debug_rejected.insert(tr.id);
     stats.map_ms += std::chrono::duration<double, std::milli>(Clock::now()-begin).count();
     return ok;
   };
@@ -340,6 +410,9 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
         stats.angular_static=gyro_guard.staticReady(time);
       }
     }
+    if (debug_mask)
+      for (const auto &tr : f.tracks)
+        snapshotTrack(tr,time,prior.landmarkIndex(tr.id)>=0,debug_mask,debug_points,debug_links);
     for (const auto &tr : f.tracks)
       for (auto it = tr.rbegin(); it != tr.rend() && it->t == time; ++it)
         stats.features[it->camera]++;
@@ -473,5 +546,27 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames) {
       plane_init_frames = 0;
     }
   }
+  if (debug_mask) try {
+    const auto health=healthReport();
+    const double pos_cov=output.P.block<3,3>(3,3).trace();
+    const std::array<const char*,3> labels{"LEFT","RIGHT","MONO"};
+    for (int i=0;i<3;++i)
+      if (cfg.camera_enabled[i] && ((debug_mask&(1u<<i)) || ((debug_mask&8) && i<2)))
+        debug_images.eyes[i]=drawEye(frames[i],debug_points[i],debug_rejected,
+                                      labels[i],stats,i,health.state,health.reason,pos_cov);
+    if ((debug_mask&8) && !debug_images.eyes[0].empty() && !debug_images.eyes[1].empty()
+        && debug_images.eyes[0].rows==debug_images.eyes[1].rows) {
+      cv::hconcat(debug_images.eyes[0],debug_images.eyes[1],debug_images.stereo);
+      const int width=debug_images.eyes[0].cols;
+      for (const auto &link:debug_links)
+        cv::line(debug_images.stereo,link.left,link.right+cv::Point2f(width,0),
+                 cv::Scalar(255,190,50),1,cv::LINE_AA);
+      // Preserve only requested individual images; montage owns its pixels.
+      for (int i=0;i<2;++i) if (!(debug_mask&(1u<<i))) debug_images.eyes[i].release();
+    }
+  } catch(const cv::Exception &) {
+    debug_images={}; // optional drawing cannot invalidate the posterior
+  }
+
 }
 } // namespace raviro
