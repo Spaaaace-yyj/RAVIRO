@@ -41,7 +41,8 @@ def stamp(message, frame, t):
 def run_case(node, mode):
     stereo = mode.startswith("stereo")
     yaml_intrinsics = mode.startswith("stereo_yaml")
-    p26 = mode.endswith("_p26")
+    p26r = mode.endswith("_p26r")
+    p26 = p26r or mode.endswith("_p26")
     p2 = p26 or mode.endswith(("_p2", "_p21", "_p22", "_p23", "_p25", "_p25r"))
     p21 = p26 or mode.endswith(("_p21", "_p22", "_p23", "_p25", "_p25r"))
     p22 = p26 or mode.endswith(("_p22", "_p23", "_p25", "_p25r"))
@@ -88,6 +89,12 @@ def run_case(node, mode):
                        "vision.mono_track_update_sec": .18, "window": 14,
                        "compute.parallel_lk": True, "compute.parallel_rectify": True,
                        "compute.mono_min_period_ms": 50.})
+    if p26r:
+        params.update({"vision.retain_short_tracks": True,
+                       "vision.rolling_visual_evidence": True,
+                       "vision.clone_horizon": .45,
+                       "compute.stereo_priority": True,
+                       "compute.parallel_lk": False, "compute.mono_min_period_ms": 90.})
     for label in ("left", "right", "mono", "tof"):
         params["enable." + label] = label in enabled
         params["frames." + label] = "test_" + label
@@ -251,7 +258,9 @@ def run_case(node, mode):
                 if p26:
                     assert mono_debug and all(m.encoding == "bgr8" and m.width == 320
                                               and m.height == 240 for m in mono_debug)
-                    assert any("parallel_lk=1" in s and "parallel_rectify=1" in s and "async_tracks=1" in s for s in status)
+                    assert any(("parallel_lk=0" if p26r else "parallel_lk=1") in s and "parallel_rectify=1" in s and "async_tracks=1" in s for s in status)
+                    if p26r:
+                        assert any("stereo_priority=1" in s and "rolling_visual_evidence=1" in s for s in status)
                     assert any(int(s.split("mono_frames=")[1].split()[0]) > 0 for s in status)
                     assert any(int(s.split("mono_budget_skipped=")[1].split()[0]) > 0 for s in status)
                 if p2:
@@ -297,6 +306,7 @@ if __name__ == "__main__":
         run_case(node, "stereo_yaml_p25")
         run_case(node, "stereo_yaml_p25r")
         run_case(node, "stereo_yaml_p26")
+        run_case(node, "stereo_yaml_p26r")
         run_case(node, "plane")
     finally:
         node.destroy_node()

@@ -126,6 +126,7 @@ bool Estimator::promote(const Track &tr) {
     recordDiagnostic(EventKind::kLandmarkPromote, before, prior, 0., nis,
                      rp.tail(rows).norm(), uint32_t(rows),
                      kDiagnosticFlagAccepted, gauge_raw, gauge_post);
+  if(applied) acceptVisualEvidence(tr.id,tr.back().t);
   stats.map_added++;
   return true;
 }
@@ -178,6 +179,7 @@ bool Estimator::observeLandmark(const Track &tr) {
     stats.map_rejected++;
     return false;
   }
+  acceptVisualEvidence(tr.id,tr.back().t);
   stats.visual_map++;
   stats.visual_tracks++;
   stats.visual_by_camera[prior.landmarks[id].camera]++;

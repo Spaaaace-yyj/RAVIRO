@@ -425,7 +425,13 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
       stats.rotation=usable[0].empty()?RotationEvidence{}:f.rotation;
       if(usable[0].empty())stats.rotation.to=time;
       if(cfg.gyro_bias_guard) {
-        gyro_guard.observe(stats.rotation,cfg);
+        // An independent down-camera tick is not a new invalid stereo
+        // measurement. Preserve recent guard history, without counting it
+        // twice. Explicitly blank front frames or a real front gap still
+        // invalidate it as before.
+        const bool independent_tick=cfg.retain_short_tracks &&
+            frames[0].empty() && time-stats.camera_time[0]<=.15;
+        if(!independent_tick) gyro_guard.observe(stats.rotation,cfg);
         stats.rotation_gyro_error.setZero();
         R raw,J;
         if(stats.rotation.valid && gyro_guard.integrate(stats.rotation.from,time,prior.x.bg,raw,J)) {
@@ -466,7 +472,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
         }
       } else if (cfg.async_tracks && !keep_anchor && it->back().t != time &&
                  !(int(prior.poses.size()) > cfg.window && it->front().t <= prior.poses.front().t) &&
-                 !(time-it->front().t >= .32) &&
+                 !(time-it->front().t >= cfg.clone_horizon) &&
                  time-it->back().t <= .25) {
         // Another camera tick must not terminate a still-live track merely
         // because its maturity threshold elapsed. Preserve its own KLT
@@ -504,7 +510,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
                      (cfg.persistent_vision ? cfg.trackAge(i) + .025 * ((it->id / 3) % 3) : .32) ||
                  (int(prior.poses.size()) > cfg.window &&
                   it->front().t <= prior.poses.front().t) ||
-                 (cfg.async_tracks && time-it->front().t>=.32)) {
+                 (cfg.async_tracks && time-it->front().t>=cfg.clone_horizon)) {
         // A mature, live track becomes a correlated landmark instead of
         // being discarded. No old pixels may be fused again.
         if (mapUpdate(*it, true)) {
@@ -512,6 +518,21 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
                     std::find_if(it->begin(), it->end(),
                                  [&](const Sample &u) { return u.t == time; }));
         } else {
+          // Age alone is not enough for a low-rate camera. If promotion
+          // failed, wait for at least three actual camera timestamps, but
+          // never retain a sample whose clone must be marginalized.
+          int distinct=0;
+          double previous=-1e100;
+          for(const auto &sample:*it)
+            if(sample.t!=previous) { ++distinct; previous=sample.t; }
+          const bool eviction=int(prior.poses.size())>cfg.window &&
+                              it->front().t<=prior.poses.front().t;
+          if(cfg.retain_short_tracks && distinct<3 && !eviction &&
+             time-it->front().t<cfg.clone_horizon &&
+             time-it->back().t<=.25) {
+            ++it;
+            continue;
+          }
           done.push_back(std::move(*it));
           it = f.tracks.erase(it);
           continue;
@@ -530,7 +551,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
                             }),
              done.end());
   pruneLandmarks();
-  if (stats.visual_tracks >= 5) {
+  if (!cfg.rolling_visual_evidence && stats.visual_tracks >= 5) {
     stats.visual = t;
     stats.visual_result = "map fused";
   }
@@ -572,12 +593,19 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
   // Persistent mode consumes each pixel once; legacy mode also refits open
   // tracks against the persistent prior for a provisional output.
   fuse(prior, done, true);
+  if(cfg.rolling_visual_evidence) {
+    const double qualified=visual_evidence.qualified(t);
+    if(qualified>stats.visual) {
+      stats.visual=qualified;
+      stats.visual_result="rolling fused";
+    }
+  }
   if (keep_anchor) {
     prior.erasePose(1);
     stats.retained_anchors++;
   } else {
     while (prior.poses.size() > 1 && (int(prior.poses.size()) > cfg.window ||
-                                      time - prior.poses.front().t >= .32))
+                                      time - prior.poses.front().t >= cfg.clone_horizon))
       prior.pop();
   }
   output = prior;

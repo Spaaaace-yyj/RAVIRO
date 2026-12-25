@@ -1,6 +1,7 @@
 #pragma once
 #include <Eigen/Dense>
 #include "diagnostics.hpp"
+#include "visual_evidence.hpp"
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -30,6 +31,8 @@ struct Config {
   int mono_features = -1, mono_landmarks = -1; // -1 = legacy per-camera limits
   int mono_factor_reserve = 0; // reserved slots when front and down compete
   bool async_tracks = false; // do not retire a live track on another camera tick
+  bool retain_short_tracks = false, rolling_visual_evidence = false;
+  double clone_horizon = .32;
   double mono_track_update_sec = -1.; // -1 = legacy maturity threshold
   double trackAge(int i) const { return i==2 && mono_track_update_sec>0 ? mono_track_update_sec : track_update_sec; }
   int featureLimit(int i) const { return i == 2 && mono_features >= 0 ? mono_features : features; }
@@ -268,6 +271,10 @@ struct Estimator {
 private:
   friend struct P25TestAccess;
   std::array<Frontend, 3> front;
+  VisualEvidence visual_evidence;
+  void acceptVisualEvidence(uint64_t id, double stamp) {
+    if (cfg.rolling_visual_evidence) visual_evidence.admit(id,stamp,t);
+  }
   V ga = V::Zero(), gw = V::Zero();
   int init = 0, bad_planes = 0, plane_init_frames = 0;
   double last_plane_init = -100;

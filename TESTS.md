@@ -3,6 +3,9 @@
 验证对象为 [33d2e23](https://github.com/Spaaaace-yyj/RAVIRO/commit/33d2e23a26fab67ab4b38f666f2e47615e00dae6) 的算法，仿真固定在 [b1201b2](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/commit/b1201b22187ac33f42a978eaba3714e63b17e3ca)。仿真代码作为测试依赖，正常构建节点不需要链接 MuJoCo。
 
 
+## P26-R 稳定性回归（2026-12-25）
+新增 CTest `visual_budget_evidence_p26r`、`sparse_three_camera_p26r` 及 ROS 配置测试。运行 `ctest --test-dir build --output-on-failure -R 'p26|p25r'`。实际测试/限制及同包评估见 [P26-R review](docs/reviews/P26R_20261225.md)；不将模拟调度等同实机性能。ToF 矩阵详见 [TOF_HANDOFF](docs/TOF_HANDOFF.md)。
+
 ## P26 三相机回归（2026-12-25）
 
 [完整测试及性能消融](docs/reviews/P26_20261225.md)：新增 CTest `async_three_camera_p26`（独立时间戳、下视真实融合、相机遮挡、PSD、LK像素等价）。最终三组核心回归通过；ROS2 节点/transport、A7Z 共载及真实原始输入待测。合成精度不代表实机精度。

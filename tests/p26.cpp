@@ -76,8 +76,12 @@ struct Result {
       mono_fused=0, front_frames=0, max_clones=0, max_mono_landmarks=0;
   double yaw=0, max_yaw=0, closure=0, rmse=0, trace=0, p95_ms=0;
 };
-Result replay(bool down,bool occlusion,double refill=1.) {
+Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false) {
   Config cfg=configuration(down);cfg.refill_ratio=refill;
+  if(stability) {
+    cfg.retain_short_tracks=cfg.rolling_visual_evidence=true;
+    cfg.clone_horizon=.45;cfg.mono_features=60;cfg.parallel_lk=false;
+  }
   Estimator e(cfg); setup(e);
   Room room;cv::RNG rng(123);Result r;
   double ref_yaw=0.,ss=0.;int n=0; std::vector<double> times;
@@ -91,12 +95,14 @@ Result replay(bool down,bool occlusion,double refill=1.) {
     for(int j=0;j<3;++j){w[j]+=rng.gaussian(.002);f[j]+=rng.gaussian(.03);}
     e.imu(t,w,f);
     std::array<cv::Mat,3> frames;
-    const bool stereo_tick=i%8==0;
+    // 10 Hz front with deterministic burst drops; camera timestamps remain real.
+    const bool stereo_tick=stability?(i%20==0 && (i%240!=100)):i%8==0;
     // Different corrected timestamps; no forced synchronization or copied
     // pixel/pose. Down-view never sees the front camera's same image.
-    const bool mono_tick=down&&i%12==3&&t>=3.5;
-    const bool front_blind=occlusion&&t>8.4&&t<9.8;
-    const bool down_blind=occlusion&&t>15.2&&t<16.5;
+    const bool mono_tick=down&&(stability?i%24==3:i%12==3)&&t>=3.5;
+    const bool both_out=both_blind&&t>18.&&t<20.2;
+    const bool front_blind=both_out||(occlusion&&t>8.4&&t<9.8);
+    const bool down_blind=both_out||(occlusion&&t>15.2&&t<16.5);
     if(stereo_tick) for(int j=0;j<2;++j) frames[j]=front_blind?
        cv::Mat::zeros(240,320,CV_8U):room.image(p,e.cam[j]);
     if(mono_tick) frames[2]=down_blind?cv::Mat::zeros(240,320,CV_8U):room.image(p,e.cam[2]);
@@ -126,11 +132,12 @@ Result replay(bool down,bool occlusion,double refill=1.) {
   if(down) {
     check(r.mono_fused>100,"independent mono pixels actually accepted");
     check(r.max_mono_landmarks<=e.cfg.mono_landmarks,"mono landmark quota");
-    check(r.lost==0,"three-view replay must not lose tracking");
+    if(both_blind)check(r.lost>0,"total occlusion must expose actual LOST");
+    else check(r.lost==0,"three-view replay must not lose tracking");
     if(occlusion)check(r.down_only_updates>5&&r.front_only_updates>5,"each camera contributes during other occlusion");
   }
   std::cout<<"P26 down="<<down<<" occlusion="<<occlusion<<" refill="<<refill<<" yaw="<<r.yaw<<" max_yaw="<<r.max_yaw
-   <<" closure="<<r.closure<<" rmse="<<r.rmse<<" max_trace="<<r.trace<<" lost_ticks="<<r.lost
+   <<" both_blind="<<both_blind<<" stability="<<stability<<" closure="<<r.closure<<" rmse="<<r.rmse<<" max_trace="<<r.trace<<" lost_ticks="<<r.lost
    <<" mono_frames="<<r.mono_frames<<" mono_fused="<<r.mono_fused<<" front_frames="<<r.front_frames
    <<" mono_only_updates="<<r.down_only_updates<<" front_only_updates="<<r.front_only_updates
    <<" clones="<<r.max_clones<<" mono_landmarks="<<r.max_mono_landmarks<<" batch_p95_ms="<<r.p95_ms<<std::endl;
@@ -182,6 +189,8 @@ int main(int argc,char**argv) {
   try {
     if(argc>1&&std::string(argv[1])=="--bench"){flowTest(true);return 0;}
     if(argc>1&&std::string(argv[1])=="--refill"){replay(true,false,.85);return 0;}
+    if(argc>1&&std::string(argv[1])=="--blind"){replay(true,true,1.,true,true);return 0;}
+    if(argc>1&&std::string(argv[1])=="--stability"){replay(true,true,1.,true);return 0;}
     flowTest(false);
     replay(false,false);replay(true,false);replay(true,true);
   }catch(const std::exception &e){std::cerr<<"P26 FAIL: "<<e.what()<<std::endl;return 1;}

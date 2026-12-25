@@ -512,6 +512,9 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.window <= 30 && cfg.features >= 10 && cfg.features <= 500 &&
         cfg.landmarks_per_camera >= 0 && cfg.landmarks_per_camera <= 20 &&
         cfg.track_update_sec >= .06 && cfg.track_update_sec <= .32 &&
+        cfg.clone_horizon >= .32 && cfg.clone_horizon <= .60 &&
+        (!cfg.retain_short_tracks || (cfg.async_tracks && cfg.persistent_vision)) &&
+        (!cfg.rolling_visual_evidence || (cfg.persistent_vision && cfg.visual_innovation_gate)) &&
         cfg.max_factor_tracks >= 10 && cfg.max_factor_tracks <= 500 &&
         (cfg.mono_features == -1 || (cfg.mono_features >= 10 && cfg.mono_features <= 500)) &&
         cfg.mono_landmarks >= -1 && cfg.mono_landmarks <= 20 &&

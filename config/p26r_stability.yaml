@@ -1,0 +1,14 @@
+# Load after rm_flying_robot_p25a.yaml and p26_three_camera.yaml.
+# Offline replay / disarmed bench only; no calibration or health threshold change.
+raviro:
+  ros__parameters:
+    vision:
+      retain_short_tracks: true
+      rolling_visual_evidence: true
+      clone_horizon: 0.45
+      mono_features: 60
+    compute:
+      stereo_priority: true
+      mono_min_period_ms: 90.0
+      # Point partitioning did not show a reliable speedup in P26 microbench.
+      parallel_lk: false

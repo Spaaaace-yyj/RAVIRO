@@ -3,6 +3,7 @@
 #include "pinhole.hpp"
 #include "parallel.hpp"
 #include "predictor.hpp"
+#include "visual_budget.hpp"
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <set>
 #include <iterator>
@@ -147,7 +148,9 @@ class Node : public rclcpp::Node {
   std::array<uint64_t, 5> late_by_stream{};
   // When recovering from load, retain the newest complete eligible pair
   // rather than spending the remaining budget on obsolete stereo work.
-  bool coalesce_stereo = false, parallel_rectify = false;
+  bool coalesce_stereo = false, parallel_rectify = false, stereo_priority = false;
+  VisualBudget visual_budget;
+  uint64_t stereo_protected = 0, mono_priority_skipped = 0;
   Pose imuFromSensor(int i) const {
     const auto &b = mounts.at(imu_frame);
     const auto &p = mounts.at(names[i]);
@@ -429,6 +432,7 @@ class Node : public rclcpp::Node {
     queue.clear();
     last = latest = published = -1;
     last_mono_admitted = -1;
+    visual_budget.reset();
     resets++;
     logged_ready = logged_scale = logged_stereo = false;
     visual_ms = tof_ms = decode_ms = 0;
@@ -757,8 +761,12 @@ class Node : public rclcpp::Node {
       // stereo pair, but retain IMU and ToF measurements at this timestamp.
       const bool old_pair = entry.mapped().image[0] && entry.mapped().image[1];
       const bool stale = max_visual_lag && latest-last > max_visual_lag;
-      const bool superseded = coalesce_stereo && old_pair &&
+      const bool would_coalesce = coalesce_stereo && old_pair &&
           latest-last > hold + 33000000LL && newerStereoReady(last);
+      const bool superseded = stereo_priority ?
+          visual_budget.coalesce(last,would_coalesce) : would_coalesce;
+      if(stereo_priority && would_coalesce && !superseded && !stale)
+        ++stereo_protected;
       if (stale || superseded) {
         stereo_skipped += old_pair;
         for (int i = 0; i < 3; ++i) {
@@ -776,9 +784,15 @@ class Node : public rclcpp::Node {
       // and tracking. Preserve exact original stamps and every IMU sample.
       // Drop reason is distinct from overload, so A/B logs are auditable.
       if (entry.mapped().image[2]) {
-        if (mono_min_period && last_mono_admitted >= 0 &&
-            last-last_mono_admitted < mono_min_period) {
+        const bool base_skip=mono_min_period && last_mono_admitted>=0 &&
+            last-last_mono_admitted<mono_min_period;
+        const bool same_pair=entry.mapped().image[0] && entry.mapped().image[1];
+        const bool priority_skip=stereo_priority && !base_skip &&
+            !visual_budget.allowDown(last,mono_min_period,newerStereoReady(last),
+              same_pair,filter.t-filter.stats.metric<.3,latest-last>hold+20000000LL);
+        if (base_skip || priority_skip) {
           ++mono_budget_skipped;
+          if(priority_skip) ++mono_priority_skipped;
           entry.mapped().image[2].reset();
           if (!entry.mapped().imu &&
               std::none_of(entry.mapped().image.begin(),entry.mapped().image.end(),
@@ -790,8 +804,13 @@ class Node : public rclcpp::Node {
       }
       try {
         auto began = Tick::now();
+        const auto before_pairs=stereo_pairs;
+        const auto before_mono=filter.stats.camera_frames[2];
         process(last, entry.mapped());
         double ms = elapsed(began) * 1000;
+        if(stereo_priority)
+          visual_budget.observe(last,stereo_pairs>before_pairs,
+             filter.stats.camera_frames[2]>before_mono,ms);
         ++batches;
         total_ms += ms;
         max_ms = std::max(ms, max_ms);
@@ -835,6 +854,13 @@ class Node : public rclcpp::Node {
         << " mono_fusion_age=" << f.t-s.camera_fused_time[2]
         << " mono_budget_skipped=" << mono_budget_skipped
         << " mono_lag_skipped=" << mono_lag_skipped
+        << " stereo_priority=" << stereo_priority
+        << " stereo_budget_protected=" << stereo_protected
+        << " mono_priority_skipped=" << mono_priority_skipped
+        << " front_cost_ewma_ms=" << visual_budget.front_ms
+        << " down_cost_ewma_ms=" << visual_budget.down_ms
+        << " rolling_visual_evidence=" << f.cfg.rolling_visual_evidence
+        << " clone_horizon=" << f.cfg.clone_horizon
         << " mono_track_ms=" << s.camera_track_ms[2]
         << " left_track_ms=" << s.camera_track_ms[0]
         << " pyramid_ms=" << s.pyramid_ms
@@ -1115,6 +1141,10 @@ public:
     cfg.mono_factor_reserve = startupParam("vision.mono_factor_reserve", 0);
     cfg.mono_track_update_sec = startupParam("vision.mono_track_update_sec", -1.);
     cfg.async_tracks = startupParam("vision.async_tracks", false);
+    cfg.retain_short_tracks = startupParam("vision.retain_short_tracks", false);
+    cfg.rolling_visual_evidence = startupParam("vision.rolling_visual_evidence", false);
+    cfg.clone_horizon = startupParam("vision.clone_horizon", .32);
+    stereo_priority = startupParam("compute.stereo_priority", false);
     cfg.parallel_lk = startupParam("compute.parallel_lk", false);
     parallel_rectify = startupParam("compute.parallel_rectify", false);
     cfg.refill_ratio = startupParam("compute.refill_ratio", 1.);

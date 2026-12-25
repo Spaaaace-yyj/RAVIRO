@@ -357,8 +357,12 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         stats.plane_metric = t;
       if (stats.visual_tracks >= 5)
         stats.visual_result = "fused";
-      if (stats.visual_tracks >= 5)
+      if (!cfg.rolling_visual_evidence && stats.visual_tracks >= 5)
         stats.visual = std::max(stats.visual, newest);
+      if (final && &s == &prior && cfg.rolling_visual_evidence) {
+        for(size_t i=0;i<tracks.size();++i)
+          if(results[i].valid) acceptVisualEvidence(tracks[i].id,tracks[i].back().t);
+      }
       if (stats.visual_stereo >= 5) {
         stats.metric = std::max(stats.metric, newest_metric);
         scale = true;
