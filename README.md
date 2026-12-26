@@ -8,7 +8,11 @@ Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C
 - [测试条件、实测误差和限制](TESTS.md)
 - [仿真接口与传感器布局](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/blob/b1201b22187ac33f42a978eaba3714e63b17e3ca/src/drone_sim/docs/SENSOR_RIG.md)
 
-## 当前候选 — P26-P (2026-12-25)
+## 当前候选 — P26-P 前端延迟修复（DeepSeek，2026-12-26）
+在 P26-P `b10cc02` 之上修复 A7Z 频繁 LOST：相机到达延迟约 30–38 ms，15 ms hold 把帧误判为 late；overlay 改为 `reorder_ms=40`、OpenCV 原生线程 4、A7Z 大核自动亲和性（6×A55 + 2×A76，不是 8×A55）及 880 ms/s 视觉预算。独立分支 `deepseek/p26p-frontend-latency`，候选提交 `474d6d8`。见 [完整审查、失败/未达项与 A7Z 数据](docs/reviews/2026-12-26_474d6d8.md)。
+A7Z 同包最终配置重复：0 LOST、late 106–113（父层 4278）、前视 16.3–16.5 Hz（父层 7.6）、下视 11.1 Hz（父层 7.2）、track P95 28 ms（P26-R 46 ms）；但高频最大缺口 345–451 ms（目标 <250 ms，来自约 36.6 s 的低视差 metric 缺口），yaw 闭合差仍约 9–10°，规划共载/RSS 未测。仅离线/拆桨台架验证，不改标定、ToF 或飞控。
+
+## 历史候选 — P26-P (2026-12-25)
 P26-R 同包 LOST 已消失，但下视有效融合严重不足。P26-P 加入双流预算、反向 LK 有效候选压缩、可选 OpenCV 原生并行及分项耗时/相机来源 yaw 诊断。见 [P26-P 实测评估、启动、A/B](docs/reviews/P26P_20261225.md)。在原 P26-R 三层参数后追加 p26p_performance.yaml，只做离线/拆桨台架验证。
 
 ## 历史候选 — P26-R (2026-12-25)

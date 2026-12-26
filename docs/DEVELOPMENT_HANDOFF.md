@@ -227,3 +227,6 @@ MuJoCo 集成按 TESTS.md、工作流固定依赖；在 ROS 环境补 `python3 t
 ## 7. 下一位 AI 开始时应回答
 
 先向用户提交不超过一页的计划：已读的基线 SHA、测试结果、你要验证哪个假设、准备修改哪些文件、如何复现、实验与回滚方案。第一阶段只做 **P24-D** 可观察性诊断和对照，不直接重写滤波器。若拿不到原始包，明确缺什么，先写可重复的诊断和合成测试。完成后新建候选 PR 或分支，并附 REVIEW_TEMPLATE.md 的各项数据；由用户把候选 SHA、diff、输出袋、日志/评估报告交回 ChatGPT 复核。复核前不合并、不覆盖冻结分支、不删除失败实验。若遇到另一个 AI 的判断与本文件冲突，要求用代码/公式/可复测实验澄清，不凭模型身份认定任何结论。
+
+## P26-P 前端延迟修复候选（DeepSeek，2026-12-26）
+父版本 P26-P `b10cc02`，独立分支 `deepseek/p26p-frontend-latency`，候选提交 `474d6d8`（后续文档提交单独记录）。修复 A7Z 上 hold=15 ms 导致的 late 丢帧（overlay hold=40）、OpenCV 原生线程与全节点大核亲和性、可回滚视觉预算 880 ms；新增 `cpu_affinity_node_selection`、`p26p_config_contract` 和 `tools/analyze_frontend_run.py`。完整 A/B、失败实验、回归结果、未达项和回滚见 [2026-12-26 审查](reviews/2026-12-26_474d6d8.md)：A7Z 最终配置 0 LOST、front 约 16.4 Hz、down 约 11.1 Hz；高频最大缺口 345–451 ms 未达 <250 ms（36.6 s 低视差 metric 缺口），yaw 约 9–10° 未解决，规划共载/RSS/真实断流未测。A7Z 失败项 `yaw_consistency_p22` 在未修改的 core 代码上可复现，未放宽阈值。下一候选优先查 36.6 s 的有效 metric 缺口和 yaw，不重复盲目加线程；规划共载需实际 deadline 测试。仅离线/拆桨台架，未合并。

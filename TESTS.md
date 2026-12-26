@@ -3,6 +3,12 @@
 验证对象为 [33d2e23](https://github.com/Spaaaace-yyj/RAVIRO/commit/33d2e23a26fab67ab4b38f666f2e47615e00dae6) 的算法，仿真固定在 [b1201b2](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/commit/b1201b22187ac33f42a978eaba3714e63b17e3ca)。仿真代码作为测试依赖，正常构建节点不需要链接 MuJoCo。
 
 
+## P26-P 前端延迟与亲和性回归（DeepSeek，2026-12-26）
+候选 `deepseek/p26p-frontend-latency` @ `474d6d8`；完整数据、失败和未达项见 [审查报告](docs/reviews/2026-12-26_474d6d8.md)。新增/扩展：`cpu_affinity_node_selection`、`p26p_config_contract`；`p26p_budget_pixel_equivalence` 增加 hold 15/40 ms 参考模型和 880 ms duty 模型；`p26p_sparse_camera` / `p26p_native_sparse_camera` / `p26p_total_occlusion` 回归继续通过。
+本地（x86_64、`-DRAVIRO_ROS=OFF -DBUILD_TESTING=ON`）：`ctest` 21/21 通过（95.84 s）。A7Z（aarch64，6×A55 + 2×A76，Humble，OpenCV 4.5.4）：`ctest` 20/21 通过；唯一失败为 `yaw_consistency_p22`（`corrected.max_yaw=3.62965` 对 `<3.5`，单测可复现；该测试和 core 代码本分支未修改，本地通过）。未放宽阈值。
+A7Z 同原始包（1×，无图像输出）最终配置 4 次运行（3 次参数重复 + 1 次默认 overlay）：0 LOST、0 reset/clips、late 106–113、前视 16.29–16.49 Hz、下视 11.07–11.09 Hz、track/factor/map P95 约 28/10/8 ms、节点约 1.27 cores、A76 66–68% busy、温度 ≤55.7 ℃。未达标：高频最大 header 缺口 345–451 ms（目标 <250 ms，36.6 s 低视差 metric 缺口，不是 late 丢帧），yaw 最终闭合差 9.1–10.4°（无外部真值，不能称精度改善）；规划共载/RSS/真实传感器断流/新 VINS 同标定对照未测。
+复算工具：`python3 tools/analyze_frontend_run.py <输出袋目录> --cpu <cpu_samples.txt> --baseline <对照目录> --check`（需要 numpy/scipy；不依赖 ROS）。`--check` 以 0 LOST、0 reset/clips、front≥14 Hz、down≥8 Hz、fast 最大缺口≤250 ms 为门槛；当前候选会在 fast 缺口项失败，原因是上述 36.6 s 事件。
+
 ## P26-P 性能/公平预算回归（2026-12-25）
 新增 `p26p_budget_pixel_equivalence`、`p26p_sparse_camera`、`p26p_total_occlusion`；`p26p_test --bench` 比较640x480反向LK压缩/原生3线程。实际结果及未测试范围见 [P26-P review](docs/reviews/P26P_20261225.md)。ROS 参数 transport 用例扩展，A7Z 待测。
 

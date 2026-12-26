@@ -195,3 +195,6 @@ $$
 
 ## P26-P：前端纯计算与调度候选
 反向 LK 的候选集合为原正向校验及 stereo epipolar gates 的交集；仅已不可能通过原最终门限的点不再计算反向，保留有效点和原图像时间戳。OpenCV 内部并行与独立图像 job 共用 OpenCV bounded team，因子 OpenMP 属于独立 phase。公平预算按两路服务时间 EWMA 保留前双目与下视 deadline，不牺牲真实健康或改变联合状态方程；硬 stale 不变。ledger v3 flags bits 8–10 标记真实视觉残差来源；混合 batch 的实际旋转修正不能拆成彼此独立的相机修正。详见 docs/reviews/P26P_20261225.md。
+
+## P26-P 前端延迟修复与 CPU 亲和性（DeepSeek，2026-12-26）
+前端数学、状态方程、gauge、几何/像素门限、健康判据与视觉修正拆分方式均不变。A7Z 上相机消息到达比 header stamp 晚约 30–38 ms、IMU 约 3 ms；ordered worker 在追赶 IMU frontier 时 15 ms hold 会把相机 stamp 推到 `last` 之后并误判 late。overlay 将 `reorder_ms` 设为 40 ms，仍小于 100 ms hard visual deadline；`enqueue()` 的时间顺序规则本身不变。`compute.cpu_affinity` 在 Node 构造期读取当前 affinity mask 与 `cpu_capacity`，`auto` 选择最高容量的 CPU（A7Z 为 6×A55 + 2×A76，两者容量 1024 与 385），pin 当前线程并把已存在的 DDS/rclcpp 线程全部 pin 到该集合，新建的 worker/OpenCV 线程继承；空值关闭。`compute.visual_budget_ms` 把原来的 820 ms/s 视觉服务预算参数化（默认 820，overlay 为 880，范围 600–950）；预算只改变两路 admission 的速率目标，不改变测量、硬 stale 或状态方程。`native_image_parallel=true` + `opencv_threads=4` 使用 OpenCV 原生 bounded team；GFTT 本身不随线程扩展，LK/rectify 可扩展，因此 A7Z 节点固定在两个 A76 上、六个 A55 留给相机驱动、录制和规划/系统负载，而不是为了占满 8 核把不适合并行的阶段拆到小核。详见 docs/reviews/2026-12-26_474d6d8.md；A7Z 仍有约 36.6 s 的低视差 metric 缺口（fast 最大 header 缺口 >250 ms）和约 9–10° 的 yaw 闭合差，未通过调整几何/健康门限掩盖。
