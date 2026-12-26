@@ -41,7 +41,8 @@ def stamp(message, frame, t):
 def run_case(node, mode):
     stereo = mode.startswith("stereo")
     yaml_intrinsics = mode.startswith("stereo_yaml")
-    p26p = mode.endswith("_p26p")
+    p26s = mode.endswith("_p26s")
+    p26p = p26s or mode.endswith("_p26p")
     p26r = p26p or mode.endswith("_p26r")
     p26 = p26r or mode.endswith("_p26")
     p2 = p26 or mode.endswith(("_p2", "_p21", "_p22", "_p23", "_p25", "_p25r"))
@@ -101,6 +102,11 @@ def run_case(node, mode):
                        "compute.native_image_parallel": True,
                        "compute.prune_reverse_lk": True,
                        "compute.opencv_threads": 3})
+    if p26s:
+        params.update({"reorder_ms": 40, "compute.preprocess_threads": 2,
+                       "compute.preprocess_cpu_affinity": "",
+                       "vision.batch_landmark_observations": False,
+                       "vision.stereo_temporal_gate": True})
     for label in ("left", "right", "mono", "tof"):
         params["enable." + label] = label in enabled
         params["frames." + label] = "test_" + label
@@ -269,6 +275,10 @@ def run_case(node, mode):
                         assert any("stereo_priority=1" in s and "rolling_visual_evidence=1" in s for s in status)
                     if p26p:
                         assert any("balanced_visual_budget=1" in s and "native_image_parallel=1" in s and "prune_reverse_lk=1" in s for s in status)
+                    if p26s:
+                        assert any("prep_threads=2" in s and "batched_landmarks=0" in s and "stereo_temporal_gate=1" in s for s in status)
+                        assert max(int(s.split("prep_hits=")[1].split()[0]) for s in status if "prep_hits=" in s) > 0, "no prepared frames consumed"
+                        assert max(int(s.split("prep_failed=")[1].split()[0]) for s in status if "prep_failed=" in s) == 0
                     assert any(int(s.split("mono_frames=")[1].split()[0]) > 0 for s in status)
                     assert any(int(s.split("mono_budget_skipped=")[1].split()[0]) > 0 for s in status)
                 if p2:
@@ -316,6 +326,7 @@ if __name__ == "__main__":
         run_case(node, "stereo_yaml_p26")
         run_case(node, "stereo_yaml_p26r")
         run_case(node, "stereo_yaml_p26p")
+        run_case(node, "stereo_yaml_p26s")
         run_case(node, "plane")
     finally:
         node.destroy_node()

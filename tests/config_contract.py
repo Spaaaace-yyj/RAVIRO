@@ -6,6 +6,7 @@ fails if the A7Z late-frame fix (reorder hold), the big-core node affinity,
 the visual service budget or the validated native threading defaults are
 silently reverted.
 """
+import copy
 import pathlib
 import sys
 
@@ -77,6 +78,27 @@ def main():
     print("P26-P config contract PASS: reorder=%dms budget=%.0fms affinity=%s native=%s threads=%d" % (
         params["reorder_ms"], compute["visual_budget_ms"], compute["cpu_affinity"],
         compute["native_image_parallel"], compute["opencv_threads"]))
+    # P26-S is additive: only the three experiment switches and prep affinity
+    # may differ from the validated DS layer.
+    s_overlay = load("p26s_pipeline.yaml")
+    if set(s_overlay) != {"compute", "vision"} or set(s_overlay["compute"]) != {
+        "preprocess_threads", "preprocess_cpu_affinity"
+    } or set(s_overlay["vision"]) != {
+        "batch_landmark_observations", "stereo_temporal_gate"
+    }:
+        raise SystemExit("P26-S overlay changes the frozen DS contract")
+    merged = copy.deepcopy(params)
+    merge(merged, s_overlay)
+    assert merged["compute"]["preprocess_threads"] == 2
+    assert merged["compute"]["preprocess_cpu_affinity"] == "spare"
+    assert merged["vision"]["batch_landmark_observations"] is False
+    assert isinstance(merged["vision"]["stereo_temporal_gate"], bool)
+    for group, keys in s_overlay.items():
+        for key in keys:
+            assert key not in params[group]
+            del merged[group][key]
+    assert merged == params, "P26-S changes base parameters"
+    print("P26-S config contract PASS: frozen DS settings, optional prep/gate/landmark switches")
 
 
 if __name__ == "__main__":

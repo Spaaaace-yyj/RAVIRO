@@ -191,6 +191,76 @@ bool Estimator::observeLandmark(const Track &tr) {
   return true;
 }
 
+// P26-S: existing landmarks at the same camera-time event share one
+// nominal point, one covariance prior and one right-attitude retraction.
+// Each two-pixel observation keeps the exact legacy marginal gate; the
+// stacked innovation covariance retains ALL inter-observation cross terms.
+// Promotions already consumed their pixels and are never in this list.
+std::vector<bool> Estimator::observeLandmarksBatch(const std::vector<Track> &tracks) {
+  std::vector<bool> accepted(tracks.size(),false);
+  if(tracks.empty())return accepted;
+  prior.ensureGauge();
+  const int n=prior.P.cols();
+  int capacity=0;
+  for(const auto &tr:tracks)capacity+=2*int(tr.size());
+  M H=M::Zero(capacity,n);
+  D residual(capacity);
+  std::vector<int> count(tracks.size()), camera(tracks.size(),-1);
+  std::vector<bool> stereo(tracks.size(),false);
+  uint32_t diag_flags=0;
+  int rows=0;
+  const double sigma=cfg.pixel_sigma;
+  for(size_t k=0;k<tracks.size();++k) {
+    const auto &tr=tracks[k];
+    const int index=prior.landmarkIndex(tr.id);
+    if(index<0||tr.empty()||tr.back().t!=t)continue;
+    const int id=(index-prior.firstLandmark())/3;
+    camera[k]=prior.landmarks[id].camera;
+    for(const auto &u:tr) {
+      if(u.t!=t)continue;
+      Eigen::Matrix<double,2,3> G;
+      Eigen::Matrix<double,2,6> J;
+      Eigen::Vector2d r;
+      if(!project(cam[u.camera],prior.poses.back(),prior.landmarks[id].p,u,G,J,r))
+        continue;
+      M h=M::Zero(2,n);
+      h.block(0,prior.firstLandmark()-6,2,6)=J;
+      h.block(0,index,2,3)=G;
+      prior.constrainGauge(h);
+      Eigen::Matrix2d S=h*prior.P*h.transpose();
+      S.diagonal().array()+=sigma*sigma;
+      Eigen::LDLT<Eigen::Matrix2d> solver(S);
+      if(!solver.isPositive()||r.norm()>8||r.dot(solver.solve(r))>9.21)continue;
+      H.middleRows(rows,2)=h;residual.segment<2>(rows)=r;rows+=2;
+      ++count[k];stereo[k]=stereo[k]||(u.camera!=camera[k]);
+      if(cfg.diagnostic_ledger)diag_flags|=diagnosticCameraFlag(u.camera);
+    }
+  }
+  if(rows) {
+    const State before=prior.x;
+    double nis=std::numeric_limits<double>::quiet_NaN();
+    const M h=H.topRows(rows);
+    const D r=residual.head(rows);
+    const double gauge=cfg.diagnostic_ledger?
+        (h*prior.activeGaugeBasis()).norm():std::numeric_limits<double>::quiet_NaN();
+    if(visualUpdate(prior,h,r,sigma,&nis)) {
+      ++stats.landmark_batches;stats.landmark_batch_rows+=rows;
+      if(cfg.diagnostic_ledger)
+        recordDiagnostic(EventKind::kLandmarkObserve,before,prior,0.,nis,r.norm(),
+            uint32_t(rows),kDiagnosticFlagAccepted|diag_flags,gauge,gauge);
+      for(size_t k=0;k<tracks.size();++k) if(count[k]) {
+        accepted[k]=true;
+        acceptVisualEvidence(tracks[k].id,tracks[k].back().t);
+        ++stats.visual_map;++stats.visual_tracks;
+        ++stats.visual_by_camera[camera[k]];
+        if(stereo[k]&&count[k]>=2)++stats.visual_stereo;
+      }
+    }
+  }
+  for(size_t k=0;k<tracks.size();++k)if(!accepted[k])++stats.map_rejected;
+  return accepted;
+}
+
 void Estimator::pruneLandmarks() {
   std::unordered_set<uint64_t> live;
   for (const auto &f : front)

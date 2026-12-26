@@ -1,5 +1,7 @@
 #include "raviro.hpp"
 #include "parallel.hpp"
+#include "image_preprocess.hpp"
+#include "temporal_geometry.hpp"
 #include <algorithm>
 #include <chrono>
 #include <opencv2/imgproc.hpp>
@@ -11,13 +13,6 @@
 #include <opencv2/video/tracking.hpp>
 namespace raviro {
 using Points = std::vector<cv::Point2f>;
-static std::vector<cv::Mat> pyramid(const cv::Mat &img) {
-  std::vector<cv::Mat> out;
-  // Own the pixels (input may be a ROS message buffer) and reuse gradients.
-  cv::buildOpticalFlowPyramid(img, out, {19,19}, 3, true,
-                             cv::BORDER_REFLECT_101, cv::BORDER_CONSTANT, false);
-  return out;
-}
 static std::vector<uchar> flowSerial(const std::vector<cv::Mat> &a,
                                const std::vector<cv::Mat> &b,
                                const Points &p, Points &q, const Points *seed, bool prune, bool stereo, unsigned &skipped) {
@@ -97,13 +92,13 @@ static std::vector<uchar> flow(const std::vector<cv::Mat> &a,
 // pose observation in the filter. Camera calibration is rectified here.
 static void stereoRotation(const Camera &c,const Camera &right,
     const std::vector<Track> &tracks,const Points &p,const Points &q,
-    std::vector<uchar> &ok,RotationEvidence &e) {
+    std::vector<uchar> &ok,RotationEvidence &e,bool temporal_gate) {
   const V baseline=c.rot.transpose()*(right.p-c.p);
   if(baseline.x()<=.01 || baseline.tail<2>().norm()>.002 ||
      (c.rot.transpose()*right.rot-R::Identity()).norm()>.01 ||
      std::abs(c.fx-right.fx)>.1 || std::abs(c.cx-right.cx)>.1) return;
   std::vector<cv::Point3f> object;
-  Points image;std::vector<size_t> ids;std::vector<double> errors;
+  Points image;std::vector<size_t> ids;std::vector<double> errors,disparities;
   for(size_t i=0;i<tracks.size();++i) {
     if(!ok[i] || tracks[i].size()<2)continue;
     const auto &tr=tracks[i];const auto &r=tr.back();
@@ -114,7 +109,7 @@ static void stereoRotation(const Camera &c,const Camera &right,
     if(disparity<2.5 || std::abs(l.pixel.y-r.pixel.y)>.9)continue;
     const V X=c.ray(p[i].x,p[i].y)*(c.fx*baseline.x()/disparity);
     if(X.z()<.15 || X.z()>10.)continue;
-    object.emplace_back(X.x(),X.y(),X.z());image.push_back(q[i]);ids.push_back(i);
+    object.emplace_back(X.x(),X.y(),X.z());image.push_back(q[i]);ids.push_back(i);disparities.push_back(disparity);
   }
   e.candidates=int(ids.size());if(ids.size()<20)return;
   cv::Mat rv,tv,inliers;
@@ -143,16 +138,26 @@ static void stereoRotation(const Camera &c,const Camera &right,
   e.valid=e.delta.allFinite() && std::isfinite(e.translation) &&
           e.reprojection<1.5 && Eigen::AngleAxisd(e.delta).angle()<.7 &&
           e.translation<1.;
-  if(e.valid) for(size_t j=0;j<ids.size();++j) {
-    // Count geometric outliers for monitoring, but do not destructively
-    // prune the MSCKF tracks using a noisy previous-frame depth estimate.
-    if(cv::norm(image[j]-projected[j])>4.) ++e.rejected;
+  if(e.valid) {
+    std::vector<bool> consensus(ids.size(),false);
+    for(int i=0;i<inliers.rows;++i)consensus[inliers.at<int>(i)]=true;
+    const V translation(tv.at<double>(0),tv.at<double>(1),tv.at<double>(2));
+    for(size_t j=0;j<ids.size();++j) {
+      if(cv::norm(image[j]-projected[j])>4.) ++e.rejected;
+      // Terminate only an incompatible *current* match; preserve preceding
+      // track samples. PnP itself is still only a monitor/bias corroborator.
+      const auto &x=object[j];
+      if(temporal_gate && stereoTemporalOutlier(c,V(x.x,x.y,x.z),disparities[j],
+          Rcp,translation,image[j],consensus[j],e.inliers,e.candidates,e.reprojection)) {
+        ok[ids[j]]=0;++e.temporal_pruned;
+      }
+    }
   }
 }
 void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
                      const std::vector<cv::Mat> &right_pyramid, int limit,
                      std::vector<Track> &done,const Camera *camera,
-                     const Camera *right,const R *prediction,int lk_threads,double refill_ratio,bool prune_reverse) {
+                     const Camera *right,const R *prediction,int lk_threads,double refill_ratio,bool prune_reverse,bool temporal_gate) {
   using Clock=std::chrono::steady_clock;
   auto elapsed=[](Clock::time_point start){return std::chrono::duration<double,std::milli>(Clock::now()-start).count();};
   timing={};
@@ -170,7 +175,7 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
         ++it;
       p.push_back(it->pixel);
     }
-    if (last_pyramid.empty()) last_pyramid = pyramid(last);
+    if (last_pyramid.empty()) last_pyramid = buildImagePyramid(last);
     Points seed;
     if(camera && prediction) {
       for(auto &pt:p) {
@@ -201,7 +206,7 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
     }
     if(camera && right && id==0) {
       const auto pnp_begin=Clock::now();
-      try { stereoRotation(*camera,*right,tracks,p,q,ok,rotation); }
+      try { stereoRotation(*camera,*right,tracks,p,q,ok,rotation,temporal_gate); }
       catch(const cv::Exception &) { rotation.valid=false; }
       timing.pnp_ms=elapsed(pnp_begin);
     }
@@ -309,7 +314,8 @@ cv::Mat drawEye(const cv::Mat &frame,const std::vector<DebugPoint> &points,
   return im;
 }
 } // namespace
-void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsigned debug_mask) {
+void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsigned debug_mask,
+                       const std::array<std::vector<cv::Mat>,3> *prepared) {
   debug_images={};
   if (!ready)
     return;
@@ -374,7 +380,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
           usable.begin(), usable.end(),
           [](const cv::Mat &img) { return !img.empty(); });
   double victim = keep_anchor ? prior.poses[1].t : prior.poses.front().t;
-  std::vector<Track> done, active;
+  std::vector<Track> done, active, pending_landmark_observations;
   // If the reference eye disappears, hand off mature stereo landmarks to
   // their already-observed right pixels and previous right image. Do not
   // duplicate the landmark or its already-consumed image observation.
@@ -412,7 +418,9 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
   const auto pyramid_start = Clock::now();
   imageParallelFor(live_cameras, cfg.vision_threads,cfg.native_image_parallel,[&](int job) {
     const int i = active_cameras[job];
-    pyramids[i] = pyramid(usable[i]);
+    if(prepared && !(*prepared)[i].empty() && (*prepared)[i][0].data==usable[i].data)
+      pyramids[i]=(*prepared)[i];
+    else pyramids[i]=buildImagePyramid(usable[i]);
   });
   stats.pyramid_ms=std::chrono::duration<double,std::milli>(Clock::now()-pyramid_start).count();
   std::array<std::vector<Track>, 3> finished;
@@ -429,7 +437,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
                      cfg.featureLimit(i), finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
                      cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed,
                      cfg.parallel_lk && (!parallel_tracking || i==1)?cfg.vision_threads:1,
-                     cfg.refill_ratio,cfg.prune_reverse_lk);
+                     cfg.refill_ratio,cfg.prune_reverse_lk,cfg.stereo_temporal_gate);
       stats.camera_timing[i]=front[i].timing;
       stats.camera_track_ms[i]=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
@@ -467,6 +475,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
     }
     if(i==0 && cfg.rotation_tracking) {
       stats.rotation=usable[0].empty()?RotationEvidence{}:f.rotation;
+      stats.stereo_temporal_pruned+=stats.rotation.temporal_pruned;
       if(usable[0].empty())stats.rotation.to=time;
       if(cfg.gyro_bias_guard) {
         // An independent down-camera tick is not a new invalid stereo
@@ -502,7 +511,13 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
         // Current observation only: old samples were consumed at promotion or
         // previous map updates, and must never enter the structureless factor.
         if (it->back().t == time) {
-          if (!mapUpdate(*it, false)) {
+          if(cfg.batch_landmark_observations) {
+            // Copy only current unconsumed pixels. Existing map points are
+            // updated together after all camera track/maturity processing.
+            Track obs;obs.id=it->id;
+            for(const auto &sample:*it) if(sample.t==time)obs.push_back(sample);
+            pending_landmark_observations.push_back(std::move(obs));
+          } else if (!mapUpdate(*it, false)) {
             it = f.tracks.erase(it);
             continue;
           }
@@ -586,6 +601,20 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
       }
       ++it;
     }
+  }
+  if(!pending_landmark_observations.empty()) {
+    auto begin=Clock::now();
+    const auto accepted=observeLandmarksBatch(pending_landmark_observations);
+    std::unordered_set<uint64_t> rejected;
+    for(size_t i=0;i<accepted.size();++i) if(!accepted[i]) {
+      const auto id=pending_landmark_observations[i].id;
+      rejected.insert(id);
+      if(debug_mask)debug_rejected.insert(id);
+    }
+    for(auto &f:front)
+      f.tracks.erase(std::remove_if(f.tracks.begin(),f.tracks.end(),
+          [&](const Track &tr){return rejected.count(tr.id)!=0;}),f.tracks.end());
+    stats.map_ms+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
   }
   stats.tracking_ms = std::max(0., elapsed_ms() - stats.map_ms);
   phase = Clock::now();

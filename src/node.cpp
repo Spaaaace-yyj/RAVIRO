@@ -1,6 +1,7 @@
 #include "raviro.hpp"
 #include "calibration.hpp"
 #include "cpu_affinity.hpp"
+#include "image_preprocess.hpp"
 #include "pinhole.hpp"
 #include "parallel.hpp"
 #include "predictor.hpp"
@@ -42,6 +43,7 @@ struct Batch {
   Tick::time_point arrival = Tick::now();
   Imu::ConstSharedPtr imu;
   std::array<Image::ConstSharedPtr, 4> image;
+  std::array<ImagePrepPool::Ptr,3> prep;
 };
 class Node : public rclcpp::Node {
   Config cfg;
@@ -127,6 +129,10 @@ class Node : public rclcpp::Node {
   std::deque<Pending> ingress;
   std::thread worker;
   std::vector<int> cpu_cpus;
+  ImagePrepPool prep_pool;
+  int preprocess_threads=0;
+  uint64_t prep_hits=0, prep_misses=0;
+  double prep_worker_ms=0.;
   bool stop_worker = false, ingress_discontinuity = false;
   static constexpr size_t ingress_capacity = 1024;
   std::array<uint64_t, 5> rx_received{};
@@ -434,6 +440,7 @@ class Node : public rclcpp::Node {
       pending_anchor.reset();
     }
     last_anchor = -1;
+    prep_pool.clear();
     queue.clear();
     last = latest = published = -1;
     last_mono_admitted = -1;
@@ -448,6 +455,25 @@ class Node : public rclcpp::Node {
         previous_uncertain = 0;
     RCLCPP_WARN(get_logger(), "Time discontinuity, resetting local frame (%d)",
                 resets);
+  }
+  // Only immutable YAML camera calibration can be used before the ordered
+  // worker validates the message. Dynamic CameraInfo/TF use the old path.
+  ImagePrepPool::Ptr submitPrep(const Image::ConstSharedPtr &m,int i) {
+    if(!preprocess_threads || i<0 || i>=3 || !yaml_intrinsics[i] ||
+       m->header.frame_id!=names[i] || m->is_bigendian ||
+       (m->encoding!="mono8" && m->encoding!="8UC1") ||
+       m->width!=unsigned(image_calibration[i].size.width) ||
+       m->height!=unsigned(image_calibration[i].size.height) ||
+       m->step<m->width || m->data.size()!=size_t(m->step)*m->height) return {};
+    // Copy the immutable map headers and retain raw buffer ownership.
+    const auto cal=image_calibration[i];
+    return prep_pool.submit(i,[m,cal]{
+      cv::Mat input(m->height,m->width,CV_8UC1,
+                    const_cast<uint8_t *>(m->data.data()),m->step);
+      PreparedImage out;
+      out.pyramid=buildImagePyramid(cal.rectify(input));
+      return out;
+    });
   }
   template <class Msg, class F>
   void listen(std::string topic, const rclcpp::QoS &qos, F fn, int stream = -1) {
@@ -474,7 +500,12 @@ class Node : public rclcpp::Node {
                 ingress_discontinuity = true;
               }
             }
-            ingress.push_back({arrival, visual, [fn, m]() { fn(m); }});
+            if constexpr (std::is_same_v<Msg, Image>) {
+              auto ticket=submitPrep(m,stream);
+              ingress.push_back({arrival, visual, [fn, m, ticket]() { fn(m,ticket); }});
+            } else {
+              ingress.push_back({arrival, visual, [fn, m]() { fn(m); }});
+            }
           }
           ingress_cv.notify_one();
           if constexpr (std::is_same_v<Msg, Imu>) {
@@ -529,7 +560,8 @@ class Node : public rclcpp::Node {
       }
     }
   }
-  template <class Msg> void enqueue(std::shared_ptr<const Msg> m, int i) {
+  template <class Msg> void enqueue(std::shared_ptr<const Msg> m, int i,
+                                   ImagePrepPool::Ptr ticket={}) {
     int64_t t = rclcpp::Time(m->header.stamp).nanoseconds();
     if constexpr (!std::is_same_v<Msg, Imu>)
       t += offset_ns.at(i);
@@ -545,8 +577,10 @@ class Node : public rclcpp::Node {
     if (inserted.second) batch.arrival = callback_arrival;
     if constexpr (std::is_same_v<Msg, Imu>)
       batch.imu = m;
-    else
+    else {
       batch.image.at(i) = m;
+      if(i<3)batch.prep.at(i)=std::move(ticket);
+    }
     if (queue.size() > 2048) {
       auto victim = std::find_if(queue.begin(), queue.end(), [](const auto &entry) {
         return !entry.second.imu && !entry.second.image[3];
@@ -618,13 +652,21 @@ class Node : public rclcpp::Node {
       filter.imu(time, last_gyro, last_accel);
     }
     std::array<cv::Mat, 3> frames;
+    std::array<ImagePyramid,3> prepared;
     bool any = false;
     double decode_total = 0.;
     bool camera_received = false;
     for (int i = 0; i < 4; i++)
       if (batch.image[i]) {
         auto decode_start = Tick::now();
-        auto mat = decode(*batch.image[i], i, parallel_rectify && i<3);
+        PreparedImage cached;
+        if(i<3 && batch.prep[i]) {
+          cached=ImagePrepPool::take(batch.prep[i]);
+          if(cached.pyramid.empty())++prep_misses;
+          else {++prep_hits;prep_worker_ms=cached.ms;}
+        }
+        auto mat = decode(*batch.image[i], i,
+                          i<3 && (parallel_rectify || !cached.pyramid.empty()));
         if (i < 3) {
           camera_received = true;
           decode_total += elapsed(decode_start) * 1000.;
@@ -636,7 +678,10 @@ class Node : public rclcpp::Node {
           filter.range(time, mat);
           tof_ms = elapsed(began) * 1000;
         } else {
-          frames[i] = mat;
+          if(!cached.pyramid.empty()) {
+            prepared[i]=std::move(cached.pyramid);
+            frames[i]=prepared[i][0];
+          } else frames[i] = mat;
           any = true;
         }
       }
@@ -648,7 +693,7 @@ class Node : public rclcpp::Node {
       std::array<int,3> jobs{};
       int count=0;
       for (int i=0;i<3;++i)
-        if (!frames[i].empty() && yaml_intrinsics[i] && !image_calibration[i].map1.empty())
+        if (!frames[i].empty() && prepared[i].empty() && yaml_intrinsics[i] && !image_calibration[i].map1.empty())
           jobs[count++]=i;
       imageParallelFor(count,cfg.vision_threads,cfg.native_image_parallel,[&](int j){
         const int i=jobs[j];
@@ -687,7 +732,7 @@ class Node : public rclcpp::Node {
       auto began = Tick::now();
       const unsigned debug_mask=requestedDebug();
       // A diagnostic failure must not reset or invalidate the estimator.
-      filter.images(time, frames,debug_mask);
+      filter.images(time, frames,debug_mask,&prepared);
       visual_ms = elapsed(began) * 1000;
       if(debug_mask) {
         try { publishDebug(stamp,debug_mask); }
@@ -715,6 +760,7 @@ class Node : public rclcpp::Node {
       // Never steal an already exact pair.
       if (it->second.image[1-other]) break;
       batch.image[other] = std::move(it->second.image[other]);
+      batch.prep[other] = std::move(it->second.prep[other]);
       ++async_pairs;
       if (!it->second.imu && std::none_of(it->second.image.begin(),it->second.image.end(),
                                          [](const auto &m){return bool(m);}))
@@ -792,6 +838,8 @@ class Node : public rclcpp::Node {
           visual_skipped += bool(entry.mapped().image[i]);
           if (i==2 && entry.mapped().image[i]) ++mono_lag_skipped;
           entry.mapped().image[i].reset();
+          ImagePrepPool::cancel(entry.mapped().prep[i]);
+          entry.mapped().prep[i].reset();
         }
         if (!entry.mapped().imu && !entry.mapped().image[2] && !entry.mapped().image[3]) {
           if (elapsed(slice) >= .004) break;
@@ -813,6 +861,8 @@ class Node : public rclcpp::Node {
           ++mono_budget_skipped;
           if(priority_skip) ++mono_priority_skipped;
           entry.mapped().image[2].reset();
+          ImagePrepPool::cancel(entry.mapped().prep[2]);
+          entry.mapped().prep[2].reset();
           if (!entry.mapped().imu &&
               std::none_of(entry.mapped().image.begin(),entry.mapped().image.end(),
                            [](const auto &m){return bool(m);})) {
@@ -889,6 +939,18 @@ class Node : public rclcpp::Node {
         << " native_image_parallel=" << f.cfg.native_image_parallel
         << " opencv_threads=" << cv::getNumThreads()
         << " prune_reverse_lk=" << f.cfg.prune_reverse_lk
+        << " prep_threads=" << preprocess_threads
+        << " prep_submitted=" << prep_pool.submitted.load()
+        << " prep_completed=" << prep_pool.completed.load()
+        << " prep_evicted=" << prep_pool.evicted.load()
+        << " prep_failed=" << prep_pool.failed.load()
+        << " prep_hits=" << prep_hits << " prep_misses=" << prep_misses
+        << " prep_worker_ms=" << prep_worker_ms
+        << " batched_landmarks=" << f.cfg.batch_landmark_observations
+        << " landmark_batches=" << s.landmark_batches
+        << " landmark_batch_rows=" << s.landmark_batch_rows
+        << " stereo_temporal_gate=" << f.cfg.stereo_temporal_gate
+        << " stereo_temporal_pruned=" << s.stereo_temporal_pruned
         << " left_temporal_ms=" << s.camera_timing[0].temporal_ms
         << " left_detect_ms=" << s.camera_timing[0].detect_ms
         << " left_stereo_ms=" << s.camera_timing[0].stereo_ms
@@ -1143,10 +1205,11 @@ public:
   Node() : rclcpp::Node("raviro") {
     // Apply CPU affinity before creating the worker, OpenCV team or any
     // rclcpp callback thread so new threads inherit the selected mask.
+    const auto initial_allowed=currentThreadCpus();
     const std::string cpu_spec =
         startupParam("compute.cpu_affinity", std::string(""));
     if (!cpu_spec.empty()) {
-      const auto allowed = currentThreadCpus();
+      const auto &allowed = initial_allowed;
       const auto capacities = cpu_spec == "auto"
           ? readCpuCapacities(int(sysconf(_SC_NPROCESSORS_CONF)))
           : std::vector<int>{};
@@ -1206,6 +1269,8 @@ public:
     cfg.async_tracks = startupParam("vision.async_tracks", false);
     cfg.retain_short_tracks = startupParam("vision.retain_short_tracks", false);
     cfg.rolling_visual_evidence = startupParam("vision.rolling_visual_evidence", false);
+    cfg.batch_landmark_observations = startupParam("vision.batch_landmark_observations", false);
+    cfg.stereo_temporal_gate = startupParam("vision.stereo_temporal_gate", false);
     cfg.clone_horizon = startupParam("vision.clone_horizon", .32);
     stereo_priority = startupParam("compute.stereo_priority", false);
     balanced_visual_budget = startupParam("compute.balanced_visual_budget", false);
@@ -1235,6 +1300,22 @@ public:
     if(cfg.native_image_parallel && cfg.parallel_lk)
       throw std::invalid_argument("native image parallel and manual LK partition are mutually exclusive");
     cv::setNumThreads(opencv_threads);
+    preprocess_threads=startupParam("compute.preprocess_threads",0);
+    const std::string prep_affinity=startupParam("compute.preprocess_cpu_affinity",std::string("spare"));
+    if(preprocess_threads<0 || preprocess_threads>3)
+      throw std::invalid_argument("compute.preprocess_threads 0..3");
+    std::vector<int> prep_cpus;
+    if(preprocess_threads && prep_affinity=="spare" && !cpu_cpus.empty()) {
+      for(int c:initial_allowed)
+        if(std::find(cpu_cpus.begin(),cpu_cpus.end(),c)==cpu_cpus.end())prep_cpus.push_back(c);
+      // Keep remaining little cores free for other applications; select up
+      // to N spare cores rather than widening the estimator mask.
+      if(prep_cpus.size()>size_t(preprocess_threads))
+        prep_cpus.erase(prep_cpus.begin(),prep_cpus.end()-preprocess_threads);
+    } else if(preprocess_threads && prep_affinity!="spare" && !prep_affinity.empty()) {
+      prep_cpus=resolveCpuAffinity(prep_affinity,initial_allowed,
+                                  readCpuCapacities(int(sysconf(_SC_NPROCESSORS_CONF))));
+    }
     const double visual_budget_ms = startupParam("compute.visual_budget_ms", 820.);
     if (!std::isfinite(visual_budget_ms) || visual_budget_ms < 600. ||
         visual_budget_ms > 950.)
@@ -1412,8 +1493,8 @@ public:
             }
           });
       listen<Image>(image_topic, sensor,
-                    [this, i](Image::ConstSharedPtr m) {
-                      enqueue<Image>(m, i);
+                    [this, i](Image::ConstSharedPtr m,ImagePrepPool::Ptr ticket) {
+                      enqueue<Image>(m, i,std::move(ticket));
                     }, i);
     }
     RCLCPP_INFO(get_logger(),
@@ -1447,6 +1528,14 @@ public:
       RCLCPP_INFO(get_logger(), "[COMPUTE] pinned %d existing node threads to CPUs %s",
                   pinned, formatCpuList(cpu_cpus).c_str());
     }
+    if(preprocess_threads) {
+      RCLCPP_INFO(get_logger(),"[COMPUTE] speculative image prep threads=%d cpu_cpus=%s (nonblocking fallback)",
+                  preprocess_threads,prep_cpus.empty()?"inherited":formatCpuList(prep_cpus).c_str());
+      prep_pool.start(preprocess_threads,[this,prep_cpus]{
+        if(!prep_cpus.empty() && !setCurrentThreadAffinity(prep_cpus))
+          RCLCPP_WARN(get_logger(),"[COMPUTE] prep affinity request failed");
+      });
+    }
     worker = std::thread([this] { runWorker(); });
   }
   ~Node() override {
@@ -1456,6 +1545,7 @@ public:
     }
     ingress_cv.notify_one();
     if (worker.joinable()) worker.join();
+    prep_pool.stop();
     drainDiagnostics();
     if (ledger_file.is_open())
       ledger_file.close();

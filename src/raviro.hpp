@@ -34,6 +34,8 @@ struct Config {
   int mono_factor_reserve = 0; // reserved slots when front and down compete
   bool async_tracks = false; // do not retire a live track on another camera tick
   bool retain_short_tracks = false, rolling_visual_evidence = false;
+  bool batch_landmark_observations = false; // common-prior updates for existing map points
+  bool stereo_temporal_gate = false; // conservative metric temporal outlier validation
   double clone_horizon = .32;
   double mono_track_update_sec = -1.; // -1 = legacy maturity threshold
   double trackAge(int i) const { return i==2 && mono_track_update_sec>0 ? mono_track_update_sec : track_update_sec; }
@@ -98,7 +100,7 @@ struct Track : std::vector<Sample> {
 };
 struct RotationEvidence {
   double from = -1., to = -1., flow = -1., reprojection = -1., translation = -1.;
-  int matches = 0, candidates = 0, inliers = 0, rejected = 0;
+  int matches = 0, candidates = 0, inliers = 0, rejected = 0, temporal_pruned = 0;
   bool valid = false;
   R delta = R::Identity(); // relative body rotation R_from^T R_to
 };
@@ -117,7 +119,7 @@ struct Frontend {
   void track(double, int, const std::vector<cv::Mat> &,
              const std::vector<cv::Mat> &, int, std::vector<Track> &,
              const Camera *camera = nullptr, const Camera *right = nullptr,
-             const R *prediction = nullptr, int lk_threads = 1, double refill_ratio = 1., bool prune_reverse = false);
+             const R *prediction = nullptr, int lk_threads = 1, double refill_ratio = 1., bool prune_reverse = false, bool temporal_gate = false);
 };
 struct Clone : Pose {
   double t;
@@ -207,6 +209,7 @@ struct Stats {
   // Latest frame diagnostics; do not affect fusion or covariance.
   int init_samples = 0, init_resets = 0, tof_valid = 0, tof_inliers = 0;
   int visual_tracks = 0, visual_stereo = 0, visual_candidates = 0;
+  uint64_t landmark_batches = 0, landmark_batch_rows = 0, stereo_temporal_pruned = 0;
   uint64_t innovation_rejected = 0, geometry_rejected = 0,
            correction_rejected = 0;
   V visual_dtheta = V::Zero(), visual_delta_bg = V::Zero(),
@@ -271,7 +274,8 @@ struct Estimator {
     std::array<cv::Mat,3> eyes;
     cv::Mat stereo;
   };
-  void images(double, const std::array<cv::Mat, 3> &, unsigned debug_mask = 0);
+  void images(double, const std::array<cv::Mat, 3> &, unsigned debug_mask = 0,
+              const std::array<std::vector<cv::Mat>,3> *prepared = nullptr);
   FrontendDebug debug_images; // bounded to latest requested frame; no fusion input
   HealthReport healthReport() const;
   std::string health() const { return healthReport().state; }
@@ -296,6 +300,7 @@ private:
   void fuse(Estimate &, const std::vector<Track> &, bool);
   bool promote(const Track &);
   bool observeLandmark(const Track &);
+  std::vector<bool> observeLandmarksBatch(const std::vector<Track> &);
   void pruneLandmarks();
 };
 R skew(const V &);

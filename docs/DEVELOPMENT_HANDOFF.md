@@ -1,5 +1,10 @@
 # RAVIRO 交叉开发交接与 P2.3 实测复盘
 
+## 最新接手入口 — P26-S（2026-12-26）
+
+以经过用户同包验证的 P26P-DS `146cd78901bcde06ed79bf8b141ffaa67f3314db` 为父版本。P26-S 在独立分支 `p26s-pipeline-joint-landmarks` 开发有界图像预处理流水线、双目时序几何校验与默认关闭的共同先验成熟路标联合更新，原四层配置后追加 P26-S overlay。保留 DS 稳定基线，三项可独立回滚，先复测后决定合并。详见 [P26-S 审查](reviews/P26S_20261226.md)。真实 YAW 10.31°/最后水平闭合差 .851m，36.6 s 断流仍是目标，不通过放宽阈值/冻结 yaw 来解决。ToF、规划共载、冲击和进一步 FEJ 仍独立，后续 DeepSeek 不在此分支直接提交。
+
+
 更新：2026-12-23（北京时间）。适用对象：接手开发的 DeepSeek/其他 AI、实测负责人杨昱杰，以及回归审查的 ChatGPT。**先读本文件、[AGENTS.md](../AGENTS.md)、[ALGORITHM.md](../ALGORITHM.md)、[TESTS.md](../TESTS.md)，再改代码。**
 
 

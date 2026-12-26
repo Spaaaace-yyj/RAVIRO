@@ -515,6 +515,9 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.clone_horizon >= .32 && cfg.clone_horizon <= .60 &&
         (!cfg.retain_short_tracks || (cfg.async_tracks && cfg.persistent_vision)) &&
         (!cfg.rolling_visual_evidence || (cfg.persistent_vision && cfg.visual_innovation_gate)) &&
+        (!cfg.stereo_temporal_gate || (cfg.rotation_tracking && cfg.stereo_enabled())) &&
+        (!cfg.batch_landmark_observations || (cfg.persistent_vision && cfg.visual_innovation_gate &&
+                                              cfg.batch_gauge && !cfg.transported_gauge)) &&
         cfg.max_factor_tracks >= 10 && cfg.max_factor_tracks <= 500 &&
         (cfg.mono_features == -1 || (cfg.mono_features >= 10 && cfg.mono_features <= 500)) &&
         cfg.mono_landmarks >= -1 && cfg.mono_landmarks <= 20 &&

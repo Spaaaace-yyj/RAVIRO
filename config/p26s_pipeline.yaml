@@ -1,0 +1,11 @@
+# P26-S candidate: load AFTER all four P26P-DS layers. Same calibration,
+# geometry/health deadlines, IMU, enabled cameras, and P26P-DS CPU budget.
+raviro:
+  ros__parameters:
+    compute:
+      preprocess_threads: 2
+      preprocess_cpu_affinity: spare
+    vision:
+      # Synthetic joint map update has a small yaw regression; opt-in only.
+      batch_landmark_observations: false
+      stereo_temporal_gate: true

@@ -1,5 +1,14 @@
 # RAVIRO v0.1 实现说明
 
+## P26-S：分阶段并行、双目时序校验与可选共同先验观测
+
+- 仅不可变 YAML 相机校正图与原始图像 buffer 可提前传给 ImagePrepPool。后台产生同一 OpenCV 去畸变和 19×19、3 层 LK 金字塔；票据与消息身份绑定，双目配对同步搬移票据。每路最多 3 个有效票据，最多 3 个后台线程，过时/重置/失效的投机结果取消，原图仍按原始排序/预算规则处理。估计器从不等待后台：未完成或出错即走原同步路径。动态 CameraInfo/TF、ToF 不参加投机。OpenCV 全局线程上限不在 worker 中动态修改。
+- P26-S 第一段仅把无状态图像预处理移出估计器临界路径。KLT 轨迹依赖 clone 淘汰、路标提升与 hand-off，仍由有序 worker 提交，不允许异步线程修改轨迹/滤波状态。保留同一 40ms reorder、100ms hard stale、健康与 fast predictor 判据。后台的 prep CPU 亲和性只是调用线程的请求，OpenCV 全局团队实际分布需 A7Z 实测。
+- `vision.stereo_temporal_gate`：复用既有前视双目 PnP RANSAC 的前帧双目深度与当前左目像素；已有 PnP 合法性与空间分布检查通过，额外要求 ≥25 个 inlier、≥80% 一致率、中值残差 ≤1 px、历史视差 ≥8 px。对非共识点把历史视差 ±1.5 px 传播至当前像素；只有实际残差超过 4 px + 深度引入的预测像素不确定度才拒绝当前匹配。不给 PnP 额外滤波测量、不删除既有历史观测；弱共识、小视差、无有效双目时保持原路径。
+- 可选 `vision.batch_landmark_observations`：收集已经存在的成熟路标 **当前时刻** 未消费像素（提升时消费过的历史像素不再进入），在本帧提升/跟踪处理完后对同一先验构造每个观测 H_i、r_i。旧的每个像素 8px gross / 2D 9.21 NIS gate 不变。堆叠 H、r，S=HPHᵀ+σ²I，完整 S 保留交叉相关；沿用 visualUpdate 的部分 gyro-bias gain 与 Joseph excess、右旋转一次注入及协方差重置。通过门限的像素只消费一次；无有效像素的轨迹退役。批量诊断事件的相机 flags 为参与像素并集，混合批次不可人为拆分。仅允许 persistent + innovation gate + batch gauge，不开启 transported gauge。
+- 这是共同先验 EKF 更新，不是完整 FEJ，不引入额外 PnP 姿态因子、不冻结航向，也不声称绝对 yaw 可观。与原 sequential update 的门限判定时刻/顺序不同，合成常态/单相机遮挡回放有小幅 yaw 退化，因此联合更新默认关闭，真实图像闭合差必须独立消融。新增有效融合批次、票据命中/回退/驱逐和联合路标批次/行数诊断。
+
+
 ## P25-A：沿误差坐标一致输运不可观方向（候选，2026-12-24）
 
 参考 [OpenVINS FEJ](https://docs.openvins.com/fej.html)、[analytic propagation](https://docs.openvins.com/propagation_analytical.html)、[MSCKF nullspace projection](https://docs.openvins.com/update-null.html)。OpenVINS FEJ 在指定的 first-estimate 线性化点形成一致的状态转移/观测雅可比；RAVIRO 的右扰动、健康 IMU 随机输入替代、21 维运动状态和持久世界路标不同，**本实现不是完整 FEJ，更不是复制 OpenVINS 源码**。

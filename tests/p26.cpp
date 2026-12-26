@@ -76,8 +76,9 @@ struct Result {
       mono_fused=0, front_frames=0, max_clones=0, max_mono_landmarks=0;
   double yaw=0, max_yaw=0, closure=0, rmse=0, trace=0, p95_ms=0;
 };
-Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true) {
+Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true,bool batched=false,bool temporal_gate=false) {
   Config cfg=configuration(down);cfg.refill_ratio=refill;
+  cfg.batch_landmark_observations=batched;cfg.stereo_temporal_gate=temporal_gate;
   if(stability) {
     cfg.retain_short_tracks=cfg.rolling_visual_evidence=true;
     cfg.clone_horizon=.45;cfg.mono_features=60;cfg.parallel_lk=false;
@@ -147,6 +148,9 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
   check(solver.info()==Eigen::Success&&solver.eigenvalues().minCoeff()>-1e-8,"posterior PSD");
   check(r.max_clones<=e.cfg.window,"bounded clone budget");
   check(e.health()=="TRACKING"||e.health()=="DEGRADED","valid recovery after test");
+  if(temporal_gate)std::cout<<"P26S stereo temporal pruned="<<e.stats.stereo_temporal_pruned<<"\n";
+  if(batched) {check(e.stats.landmark_batches>0 && e.stats.landmark_batch_rows>0,"joint map updates exercised");
+    std::cout<<"P26S map batches/rows="<<e.stats.landmark_batches<<"/"<<e.stats.landmark_batch_rows<<"\n";}
   if(performance) {
     check(front_events>0 && down_events>0,"camera-attributed committed visual events");
     std::cout<<"camera ledger events front/down/mixed="<<front_events<<"/"<<down_events<<"/"<<mixed_events<<"\n";
@@ -211,6 +215,10 @@ int main(int argc,char**argv) {
   try {
     if(argc>1&&std::string(argv[1])=="--bench"){flowTest(true);return 0;}
     if(argc>1&&std::string(argv[1])=="--refill"){replay(true,false,.85);return 0;}
+    if(argc>1&&std::string(argv[1])=="--p26s-yaw"){replay(true,true,1.,true,false,true,true,false,true);return 0;}
+    if(argc>1&&std::string(argv[1])=="--p26s-yaw-blind"){replay(true,true,1.,true,true,true,true,false,true);return 0;}
+    if(argc>1&&std::string(argv[1])=="--p26s"){replay(true,true,1.,true,false,true,true,true);return 0;}
+    if(argc>1&&std::string(argv[1])=="--p26s-blind"){replay(true,true,1.,true,true,true,true,true);return 0;}
     if(argc>1&&std::string(argv[1])=="--performance-default"){replay(true,true,1.,true,false,true,false);return 0;}
     if(argc>1&&std::string(argv[1])=="--performance"){replay(true,true,1.,true,false,true);return 0;}
     if(argc>1&&std::string(argv[1])=="--performance-blind"){replay(true,true,1.,true,true,true);return 0;}

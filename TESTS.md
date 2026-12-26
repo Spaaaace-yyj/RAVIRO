@@ -1,5 +1,10 @@
 # 验证记录
 
+## P26-S 候选测试（2026-12-26）
+
+独立分支 `p26s-pipeline-joint-landmarks`。见 [P26-S review](docs/reviews/P26S_20261226.md)。新增 `p26s_prepared_and_joint_landmark`（票据容量、取消、重置、非阻塞 fallback；同像素同步/后台全状态与 P 等价；联合路标相对 yaw、global yaw gauge、order、PSD；双目时序剔除的共识及深度不确定度门控），`p26s_sparse_camera` / `p26s_total_occlusion`（旧 P26 合成输入，启用联合路标；有小幅退化，默认关闭），`p26s_yaw_temporal_geometry` / `p26s_yaw_total_occlusion`（仅时序几何校验），Humble transport 新模式 `stereo_yaml_p26s`（实际消耗预处理结果）。测试结果及未测范围见报告；在 A7Z 未复测之前不能声称已消除 36.6s 缺口或提高真实 yaw。
+
+
 验证对象为 [33d2e23](https://github.com/Spaaaace-yyj/RAVIRO/commit/33d2e23a26fab67ab4b38f666f2e47615e00dae6) 的算法，仿真固定在 [b1201b2](https://github.com/Spaaaace-yyj/RM_Dron_mujoco_sim/commit/b1201b22187ac33f42a978eaba3714e63b17e3ca)。仿真代码作为测试依赖，正常构建节点不需要链接 MuJoCo。
 
 

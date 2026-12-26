@@ -1,5 +1,12 @@
 # RAVIRO
 
+## P26-S：有界图像预处理流水线 + 双目时序几何校验（候选）
+
+基线为独立 DeepSeek P26P-DS `146cd78901bcde06ed79bf8b141ffaa67f3314db`，用户同包复核 0 LOST/0 reset，但高频最大缺口 354.1 ms、最终 yaw 闭合差 10.31°。P26-S 不修改健康/预测阈值、时间标定、ToF 或飞控配置。新增 YAML 相机的后台去畸变及 LK 金字塔，最多每路三份投机票据，未就绪立即同步回退；KLT/特征生命周期和状态提交仍为有序 worker。新增高置信双目 PnP 共识校验，仅对明确的时序错误匹配拒绝当前像素；PnP 本身仍不进入滤波器。成熟路标共同先验联合更新保留为可选实验，合成遮挡回放出现轻微 yaw 退化，因此默认关闭。不锁 yaw。独立候选，未宣称实机提速/精度已改善。详见 [P26-S 复核及测试](docs/reviews/P26S_20261226.md)。
+
+在原四层参数后追加 `p26s_pipeline.yaml`；启动命令见报告。可分别追加 `-p compute.preprocess_threads:=0` 或 `-p vision.stereo_temporal_gate:=false`；联合更新默认关闭，三个开关全关闭回到 P26P-DS 算法路径。
+
+
 Resilient Asynchronous Visual–Inertial–Range Odometry。面向无人机的 C++17 局部里程计，包含 ROS 2 Humble 节点和 MuJoCo 可复现测试。
 
 当前是仿真原型。默认前视双目、下视单目和下视 8×8 ToF，也支持下视双目、前视单目。前视和下视不需要公共视场。传感器安装方向由静态 TF 或 YAML 固定外参决定。估计器不读取真值里程计、PX4 位置、完整深度图或碰撞事件。

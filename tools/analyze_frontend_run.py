@@ -206,7 +206,10 @@ def analyze(bag):
         "late", "late_left", "late_right", "late_imu", "clips", "ingress_drop", "reset_id",
         "stereo_pairs", "async_pairs", "stereo_skipped", "stereo_budget_skipped",
         "mono_frames", "mono_budget_skipped", "mono_lag_skipped", "visual_skipped",
-        "left_frames", "left_fused_batches", "left_fused_tracks", "mono_fused_tracks",
+        "left_frames", "left_fused_batches", "left_fused_tracks", "mono_fused_batches", "mono_fused_tracks",
+        "prep_threads", "prep_submitted", "prep_completed", "prep_evicted", "prep_failed",
+        "prep_hits", "prep_misses", "batched_landmarks", "landmark_batches", "landmark_batch_rows",
+        "stereo_temporal_gate", "stereo_temporal_pruned",
         "map_added", "geometry_rejected", "innovation_rejected", "map_rejected",
         "cpu_affinity", "native_image_parallel", "opencv_threads", "reordered_ms") if k in last}
 
@@ -219,6 +222,10 @@ def analyze(bag):
         "frontend": {
             "front": batch_stats("front", front_idx),
             "down": batch_stats("down", down_idx),
+            "front_fused": batch_stats("front_fused", np.flatnonzero(np.r_[False, np.diff(v("left_fused_batches")) > 0])),
+            "down_fused": batch_stats("down_fused", np.flatnonzero(np.r_[False, np.diff(v("mono_fused_batches")) > 0])),
+            "prep_hit_ratio": (last["prep_hits"] / max(1., last.get("prep_hits", 0) + last.get("prep_misses", 0))
+                               if last.get("prep_threads", 0) else None),
             "late": {k: last.get(k) for k in ("late", "late_left", "late_right")},
             "age_visual_ms": st(v("age_visual"), 1000.0),
             "age_left_ms": st(v("age_left"), 1000.0),
@@ -313,7 +320,8 @@ def main():
         "clips_zero": (fe["counters"].get("clips") or 0) == 0,
         "front_hz": (fe["front"]["hz"] or 0) >= args.min_front,
         "down_hz": (fe["down"]["hz"] or 0) >= args.min_down,
-        "fast_max_gap": (report["outputs"].get("fast", {}).get("largest_gap_ms") or 0) <= args.max_fast_gap_ms,
+        "fast_max_gap": "fast" in report["outputs"] and report["outputs"]["fast"].get("largest_gap_ms") is not None
+                        and report["outputs"]["fast"]["largest_gap_ms"] <= args.max_fast_gap_ms,
     }
     report["checks"] = {"gates": checks, "min_front_hz": args.min_front,
                         "min_down_hz": args.min_down, "max_fast_gap_ms": args.max_fast_gap_ms,
@@ -337,6 +345,12 @@ def main():
           f"queue_lag_p95={fe['queue_lag_ms'].get('p95'):.1f}ms "
           f"visual_update_hz={fe['visual_update_hz']:.2f} stereo_skip={fe['stereo_skip_ratio']:.3f}")
     print(f"per-pair p95 ms: {fe['per_pair_timing_p95_ms']}")
+    for name in ("front_fused", "down_fused"):
+        x = fe[name]
+        print(f"{name}: batches={x['batches']} hz={x['hz']} max_gap_ms={x['max_gap_ms']}")
+    if fe["prep_hit_ratio"] is not None:
+        print(f"prep: hit_ratio={fe['prep_hit_ratio']:.3f}, counters=" +
+              str({k:v for k,v in fe["counters"].items() if k.startswith("prep_") or k.startswith("landmark_batch")}))
     if fe.get("prediction"):
         print(f"prediction: {json.dumps(fe['prediction'], ensure_ascii=False)}")
     for name in ("front", "down"):
