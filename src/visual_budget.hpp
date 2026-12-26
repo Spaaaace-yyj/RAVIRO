@@ -60,7 +60,11 @@ struct BalancedVisualBudget {
   static constexpr int64_t ms=1000000;
   int64_t last_front=-1,last_down=-1,next_front=-1,next_down=-1;
   double front_ms=45.,down_ms=20.;
-  void reset(){*this=BalancedVisualBudget{};}
+  // Visual service budget per second, including the ~10 ms callback reserve
+  // per front batch.  Default 820 ms/s leaves about 18% wall time for IMU,
+  // ingress and reporting; configurable for platform A/B tests.
+  double duty_ms=820.;
+  void reset(){const double d=duty_ms;*this=BalancedVisualBudget{};duty_ms=d;}
   bool frontDue(int64_t stamp)const{return next_front<0||stamp+2*ms>=next_front;}
   bool downDue(int64_t stamp)const{return next_down<0||stamp+2*ms>=next_down;}
   bool frontPresent(int64_t stamp,bool pending)const{
@@ -71,13 +75,13 @@ struct BalancedVisualBudget {
   double downRate(int64_t stamp,int64_t nominal,bool pending)const{
     const double target=1000./std::max(50.,double(nominal)/ms);
     if(!frontPresent(stamp,pending))return target;
-    const double feasible=(820.-10.*front_ms)/std::max(1.,down_ms);
+    const double feasible=(duty_ms-10.*front_ms)/std::max(1.,down_ms);
     return std::clamp(feasible,std::min(7.5,target),target);
   }
   double frontRate(int64_t stamp,int64_t nominal,bool down_enabled)const{
     const bool recent_down=last_down<0||stamp-last_down<500*ms;
     const double down=down_enabled&&recent_down?downRate(stamp,nominal,true)*down_ms:0.;
-    return std::clamp((820.-down)/std::max(1.,front_ms),8.,30.);
+    return std::clamp((duty_ms-down)/std::max(1.,front_ms),8.,30.);
   }
   static int64_t advance(int64_t due,int64_t stamp,double hz){
     const int64_t period=std::llround(1e9/hz);

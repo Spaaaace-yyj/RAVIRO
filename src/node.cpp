@@ -1,5 +1,6 @@
 #include "raviro.hpp"
 #include "calibration.hpp"
+#include "cpu_affinity.hpp"
 #include "pinhole.hpp"
 #include "parallel.hpp"
 #include "predictor.hpp"
@@ -125,6 +126,7 @@ class Node : public rclcpp::Node {
   std::condition_variable ingress_cv;
   std::deque<Pending> ingress;
   std::thread worker;
+  std::vector<int> cpu_cpus;
   bool stop_worker = false, ingress_discontinuity = false;
   static constexpr size_t ingress_capacity = 1024;
   std::array<uint64_t, 5> rx_received{};
@@ -1139,6 +1141,31 @@ class Node : public rclcpp::Node {
 
 public:
   Node() : rclcpp::Node("raviro") {
+    // Apply CPU affinity before creating the worker, OpenCV team or any
+    // rclcpp callback thread so new threads inherit the selected mask.
+    const std::string cpu_spec =
+        startupParam("compute.cpu_affinity", std::string(""));
+    if (!cpu_spec.empty()) {
+      const auto allowed = currentThreadCpus();
+      const auto capacities = cpu_spec == "auto"
+          ? readCpuCapacities(int(sysconf(_SC_NPROCESSORS_CONF)))
+          : std::vector<int>{};
+      if (cpu_spec == "auto" && capacities.empty())
+        RCLCPP_WARN(get_logger(),
+                    "[COMPUTE] cpu_capacity unavailable; cpu_affinity=auto is a no-op");
+      cpu_cpus = resolveCpuAffinity(cpu_spec, allowed, capacities);
+      if (!cpu_cpus.empty()) {
+        if (!setCurrentThreadAffinity(cpu_cpus))
+          RCLCPP_WARN(get_logger(), "[COMPUTE] cannot set CPU affinity %s: %s",
+                      formatCpuList(cpu_cpus).c_str(), std::strerror(errno));
+        else
+          RCLCPP_INFO(get_logger(), "[COMPUTE] cpu_affinity=%s selected CPUs %s",
+                      cpu_spec.c_str(), formatCpuList(cpu_cpus).c_str());
+      } else {
+        RCLCPP_INFO(get_logger(), "[COMPUTE] cpu_affinity=%s leaves CPUs unchanged",
+                    cpu_spec.c_str());
+      }
+    }
     cfg.accel_limit = declare_parameter("accel_limit", cfg.accel_limit);
     cfg.gyro_limit = declare_parameter("gyro_limit", cfg.gyro_limit);
     cfg.window = declare_parameter("window", cfg.window);
@@ -1208,6 +1235,11 @@ public:
     if(cfg.native_image_parallel && cfg.parallel_lk)
       throw std::invalid_argument("native image parallel and manual LK partition are mutually exclusive");
     cv::setNumThreads(opencv_threads);
+    const double visual_budget_ms = startupParam("compute.visual_budget_ms", 820.);
+    if (!std::isfinite(visual_budget_ms) || visual_budget_ms < 600. ||
+        visual_budget_ms > 950.)
+      throw std::invalid_argument("compute.visual_budget_ms must be 600..950");
+    balanced_budget.duty_ms = visual_budget_ms;
     max_visual_lag = std::llround(max_lag * 1e6);
     cfg.camera_enabled[0] = startupParam("enable.left", true);
     cfg.camera_enabled[1] = startupParam("enable.right", true);
@@ -1386,8 +1418,10 @@ public:
     }
     RCLCPP_INFO(get_logger(),
                 "[COMPUTE] dedicated ingress/estimator threads; vision_threads=%d "
-                "opencv_threads=%d max_visual_lag=%.1fms",
-                cfg.vision_threads, cv::getNumThreads(), max_lag);
+                "opencv_threads=%d max_visual_lag=%.1fms budget_ms=%.0f cpu_cpus=%s",
+                cfg.vision_threads, cv::getNumThreads(), max_lag,
+                visual_budget_ms,
+                cpu_cpus.empty() ? "unchanged" : formatCpuList(cpu_cpus).c_str());
     RCLCPP_INFO(get_logger(),
                 "[START] hybrid_input=%d gauge_consistency=%d gyro_bias_gain=%.3f "
                 "rotation_tracking=%d gyro_bias_guard=%d init_duration=%.2fs",
@@ -1408,6 +1442,11 @@ public:
                 "[START] Waiting for sensor images, required CameraInfo and stationary IMU%s. "
                 "Output: /raviro/odometry, /raviro/status",
                 extrinsic_source == "tf" ? " and static TF" : "");
+    if (!cpu_cpus.empty()) {
+      const int pinned = pinAllThreads(cpu_cpus);
+      RCLCPP_INFO(get_logger(), "[COMPUTE] pinned %d existing node threads to CPUs %s",
+                  pinned, formatCpuList(cpu_cpus).c_str());
+    }
     worker = std::thread([this] { runWorker(); });
   }
   ~Node() override {
