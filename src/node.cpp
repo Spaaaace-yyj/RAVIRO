@@ -970,6 +970,19 @@ class Node : public rclcpp::Node {
         << " feature_lifecycle=" << f.cfg.feature_lifecycle
         << " two_view_mono=" << f.cfg.two_view_mono
         << " anchored_triangulation=" << f.cfg.anchored_triangulation
+        << " flow_consensus=" << f.cfg.flow_consensus
+        << " flow_consensus_pruned=" << s.flow_consensus_pruned[0] << "/" << s.flow_consensus_pruned[1] << "/" << s.flow_consensus_pruned[2]
+        << " left_consensus_ms=" << s.camera_timing[0].consensus_ms
+        << " mono_consensus_ms=" << s.camera_timing[2].consensus_ms
+        << " robust_triangulation=" << f.cfg.robust_triangulation
+        << " robust_track_innovation=" << f.cfg.robust_track_innovation
+        << " robust_tracks=" << s.robust_tracks
+        << " mono_pixel_sigma=" << f.cfg.pixelSigma(2)
+        << " mono_parallax_gate=" << f.cfg.mono_parallax_gate
+        << " mono_parallax_rejected=" << s.mono_parallax_rejected
+        << " paired_landmark_update=" << f.cfg.paired_landmark_update
+        << " paired_landmarks=" << s.paired_landmarks
+        << " paired_rejected=" << s.paired_rejected
         << " reference_jacobians=" << f.cfg.reference_jacobians
         << " sparse_visual_covariance=" << f.cfg.sparse_visual_covariance
         << " track_segments=" << f.stats.track_segments[0] << "/" << f.stats.track_segments[1] << "/" << f.stats.track_segments[2]
@@ -1264,6 +1277,15 @@ public:
     cfg.anchored_triangulation = startupParam("vision.anchored_triangulation", false);
     cfg.reference_jacobians = startupParam("vision.reference_jacobians", false);
     cfg.sparse_visual_covariance = startupParam("vision.sparse_visual_covariance", false);
+    cfg.flow_consensus = startupParam("vision.flow_consensus", false);
+    cfg.robust_triangulation = startupParam("vision.robust_triangulation", false);
+    cfg.robust_track_innovation = startupParam("vision.robust_track_innovation", false);
+    cfg.mono_parallax_gate = startupParam("vision.mono_parallax_gate", false);
+    cfg.paired_landmark_update = startupParam("vision.paired_landmark_update", false);
+    cfg.mono_pixel_sigma = startupParam("vision.mono_pixel_sigma", -1.);
+    if(cfg.robust_track_innovation&&!cfg.visual_innovation_gate)
+      throw std::invalid_argument("robust_track_innovation requires innovation_gate");
+
     if(cfg.reference_jacobians && (!cfg.fixed_linearization || !cfg.batch_gauge || cfg.transported_gauge))
       throw std::invalid_argument("reference_jacobians requires fixed_linearization and batch_gauge, not transported_gauge");
     cfg.gauge_reset = startupParam("vision.gauge_reset", true);
@@ -1286,6 +1308,8 @@ public:
     cfg.rolling_visual_evidence = startupParam("vision.rolling_visual_evidence", false);
     cfg.batch_landmark_observations = startupParam("vision.batch_landmark_observations", false);
     cfg.stereo_temporal_gate = startupParam("vision.stereo_temporal_gate", false);
+    if(cfg.paired_landmark_update&&cfg.batch_landmark_observations)
+      throw std::invalid_argument("paired_landmark_update and batch_landmark_observations are exclusive");
     cfg.clone_horizon = startupParam("vision.clone_horizon", .32);
     stereo_priority = startupParam("compute.stereo_priority", false);
     balanced_visual_budget = startupParam("compute.balanced_visual_budget", false);

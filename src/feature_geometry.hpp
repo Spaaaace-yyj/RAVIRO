@@ -2,6 +2,7 @@
 #include "raviro.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace raviro {
 // Original implementation inspired by inverse-depth refinement in OpenVINS.
@@ -13,7 +14,39 @@ struct FeatureView {
   const Camera *camera;
   Eigen::Vector2d pixel;
 };
-inline bool refineInverseDepth(const std::vector<FeatureView> &views, V &X) {
+// Angular baseline of fitted point, independent of apparent image motion
+// (pure rotation / pixel noise do not supply translation parallax).  Compare
+// against calibrated pixel angular uncertainty, not a fixed floor height.
+inline bool sufficientMonoParallax(const std::vector<FeatureView>& views,
+                                   const V& X,double pixel_sigma) {
+  if(views.size()<3||!X.allFinite())return false;
+  std::vector<V> rays; rays.reserve(views.size());
+  double min_focal=std::numeric_limits<double>::infinity();
+  for(const auto& v:views) {
+    const V ray=X-v.origin;
+    if(!ray.allFinite()||ray.norm()<.07)return false;
+    rays.push_back(ray.normalized());
+    min_focal=std::min({min_focal,v.camera->fx,v.camera->fy});
+  }
+  if(!(min_focal>0))return false;
+  const double threshold=4.*pixel_sigma/min_focal;
+  for(size_t i=0;i<rays.size();++i)for(size_t j=0;j<i;++j)
+    if(rays[i].dot(rays[j])>0. && rays[i].cross(rays[j]).norm()>=threshold)
+      return true;
+  return false;
+}
+
+// Huber-IRLS weight is evaluated at the nominal fit. Scaling the complete
+// projected track by sqrt(weight) later is equivalent to increasing its
+// measurement covariance (not applying a partial/incorrect Kalman gain).
+inline double robustInnovationWeight(double nis,int dof) {
+  if(!std::isfinite(nis)||nis<0.||dof<1)return 0.;
+  const double q=dof*std::pow(1.-2./(9.*dof)+1.64485*std::sqrt(2./(9.*dof)),3);
+  return nis>q?std::sqrt(q/nis):1.;
+}
+
+inline bool refineInverseDepth(const std::vector<FeatureView> &views, V &X,
+                               double huber=0.) {
   if (views.size()<2 || !X.allFinite()) return false;
   const auto &anchor=views.front();
   const V xyz=anchor.Rwc.transpose()*(X-anchor.origin);
@@ -34,8 +67,10 @@ inline bool refineInverseDepth(const std::vector<FeatureView> &views, V &X) {
       L<<c.fx,0.,-c.fx*x,0.,c.fy,-c.fy*y;
       R Jq=B; Jq.col(2)=d;
       const Eigen::Matrix<double,2,3> J=L*Jq/q.z();
-      A.noalias()+=J.transpose()*J; b.noalias()+=J.transpose()*r;
-      cost+=r.squaredNorm();
+      const double norm=r.norm();
+      const double weight=huber>0.&&norm>huber?huber/norm:1.;
+      A.noalias()+=weight*J.transpose()*J; b.noalias()+=weight*J.transpose()*r;
+      cost+=weight<1.?2.*huber*norm-huber*huber:r.squaredNorm();
     }
     return std::isfinite(cost)&&A.allFinite()&&b.allFinite();
   };

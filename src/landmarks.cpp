@@ -31,6 +31,7 @@ bool Estimator::promote(const Track &tr) {
     return false;
   prior.ensureGauge();
   const int camera = tr.front().camera;
+  const double sigma=cfg.pixelSigma(camera);
   int count = 0;
   for (const auto &lm : prior.landmarks)
     count += lm.camera == camera;
@@ -59,14 +60,20 @@ bool Estimator::promote(const Track &tr) {
     return false;
   V X = A.ldlt().solve(b);
   bool refined=false;
-  if (cfg.anchored_triangulation) {
-    std::vector<FeatureView> views;
+  std::vector<FeatureView> views;
+  const bool mono=std::all_of(tr.begin(),tr.end(),[camera](const Sample& u){return u.camera==camera;});
+  if (cfg.anchored_triangulation || cfg.robust_triangulation ||
+      (cfg.mono_parallax_gate&&mono)) {
     for (size_t i=0;i<tr.size();++i) {
       const auto &c=cam[tr[i].camera]; const auto &pose=prior.poses[ids[i]];
       views.push_back({pose.rot*c.rot,pose.p+pose.rot*c.p,&c,
                        {tr[i].pixel.x,tr[i].pixel.y}});
     }
-    refined=refineInverseDepth(views,X);
+    // Promotion uses a Gaussian covariance/decomposition; use the
+    // ordinary least-squares LM fit, not data-dependent Huber weights.
+    if(cfg.anchored_triangulation||cfg.robust_triangulation)
+      refined=refineInverseDepth(views,X);
+    if(cfg.robust_triangulation&&!refined)return false;
   }
   const int iterations=refined?1:4;
   M G(2 * tr.size(), 3), J = M::Zero(2 * tr.size(), prior.P.cols());
@@ -85,6 +92,8 @@ bool Estimator::promote(const Track &tr) {
     if (iter+1 < iterations)
       X += (G.transpose() * G).ldlt().solve(G.transpose() * r);
   }
+  if(cfg.mono_parallax_gate&&mono&&!sufficientMonoParallax(views,X,sigma))
+    return false;
   if (!X.allFinite() || r.cwiseAbs().maxCoeff() > 2.5)
     return false;
   R info = G.transpose() * G;
@@ -93,7 +102,7 @@ bool Estimator::promote(const Track &tr) {
     return false;
   // Orthogonal decomposition: augmentation consumes the landmark-column
   // component; the remaining independent component constrains the poses.
-  R noise = cfg.pixel_sigma * cfg.pixel_sigma * info.ldlt().solve(R::Identity());
+  R noise = sigma * sigma * info.ldlt().solve(R::Identity());
   M W = -info.ldlt().solve(G.transpose() * J);
   R rel = noise + W * prior.P * W.transpose();
   // Depth uncertainty relative to the anchor, not a world-frame prior.
@@ -115,7 +124,7 @@ bool Estimator::promote(const Track &tr) {
   if (cfg.visual_innovation_gate) {
     const D r0 = rp.tail(rows);
     M S = J0 * prior.P * J0.transpose();
-    S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
+    S.diagonal().array() += sigma * sigma;
     Eigen::LDLT<M> solver(S);
     const double dof = rows;
     const double threshold = dof * std::pow(1. - 2./(9.*dof) +
@@ -133,7 +142,7 @@ bool Estimator::promote(const Track &tr) {
   if (cfg.diagnostic_ledger)
     gauge_post = (H*prior.activeGaugeBasis()).norm();
   double nis = std::numeric_limits<double>::quiet_NaN();
-  const bool applied = visualUpdate(prior,H,rp.tail(rows),cfg.pixel_sigma,&nis);
+  const bool applied = visualUpdate(prior,H,rp.tail(rows),sigma,&nis);
   if (cfg.diagnostic_ledger && applied) {
     uint32_t cameras=0;
     for(const auto &sample:tr) cameras|=diagnosticCameraFlag(sample.camera);
@@ -154,6 +163,15 @@ bool Estimator::observeLandmark(const Track &tr) {
   const int id = int((index - prior.firstLandmark()) / 3);
   int used = 0;
   bool stereo = false;
+  // P26-U: both eyes of one existing landmark use the SAME prior.
+  // Keep individual gating but reject incompatible pairs jointly. A valid
+  // single eye remains useful when the other marginal gate fails.
+  const bool paired=cfg.paired_landmark_update && prior.landmarks[id].camera!=2 &&
+      std::count_if(tr.begin(),tr.end(),[&](const Sample& u){return u.t==t;})==2;
+  M pairH;D pairR;
+  double pair_gauge_raw=0.;
+  uint32_t pair_flags=0;
+  if(paired){pairH.resize(4,prior.P.cols());pairR.resize(4);}
   for (const auto &u : tr) {
     if (u.t != t)
       continue;
@@ -170,13 +188,23 @@ bool Estimator::observeLandmark(const Track &tr) {
     if (cfg.diagnostic_ledger)
       gauge_raw = (H*prior.activeGaugeBasis()).norm();
     prior.constrainGauge(H);
-    const double sigma = cfg.pixel_sigma;
+    const double sigma = cfg.pixelSigma(u.camera);
     Eigen::Matrix2d S = H * prior.P * H.transpose();
     S.diagonal().array() += sigma * sigma;
     Eigen::LDLT<Eigen::Matrix2d> solver(S);
     // 99% two-dimensional innovation gate, with an absolute gross match gate.
     if (!solver.isPositive() || r.norm() > 8 || r.dot(solver.solve(r)) > 9.21)
       continue;
+    if(paired) {
+      pairH.middleRows(2*used,2)=H;
+      pairR.segment<2>(2*used)=r;
+      ++used;stereo|=u.camera!=prior.landmarks[id].camera;
+      if(cfg.diagnostic_ledger) {
+        pair_gauge_raw=std::max(pair_gauge_raw,gauge_raw);
+        pair_flags|=diagnosticCameraFlag(u.camera);
+      }
+      continue;
+    }
     const State before = prior.x;
     double gauge_post = std::numeric_limits<double>::quiet_NaN();
     if (cfg.diagnostic_ledger)
@@ -189,6 +217,33 @@ bool Estimator::observeLandmark(const Track &tr) {
     if (!applied) continue;
     used++;
     stereo |= u.camera != prior.landmarks[id].camera;
+  }
+  if(paired&&used) {
+    const M H=pairH.topRows(2*used);
+    const D r=pairR.head(2*used);
+    const double sigma=cfg.pixel_sigma;
+    const State before=prior.x;
+    double nis=std::numeric_limits<double>::quiet_NaN();
+    bool compatible=true;
+    if(used==2) {
+      Eigen::Matrix4d S=H*prior.P*H.transpose();
+      S.diagonal().array()+=sigma*sigma;
+      Eigen::LDLT<Eigen::Matrix4d> solver(S);
+      // Exact 99% chi-square for four independent scalar pixel noises,
+      // with all predicted covariance cross terms retained.
+      const double score=solver.isPositive()?r.dot(solver.solve(r)):
+          std::numeric_limits<double>::infinity();
+      compatible=std::isfinite(score)&&score>=0.&&score<=13.2767;
+      if(!compatible)++stats.paired_rejected;
+    }
+    const double gauge_post=cfg.diagnostic_ledger?
+        (H*prior.activeGaugeBasis()).norm():std::numeric_limits<double>::quiet_NaN();
+    if(compatible&&visualUpdate(prior,H,r,sigma,&nis)) {
+      if(used==2)++stats.paired_landmarks;
+      if(cfg.diagnostic_ledger)
+        recordDiagnostic(EventKind::kLandmarkObserve,before,prior,0.,nis,r.norm(),
+            uint32_t(r.size()),kDiagnosticFlagAccepted|pair_flags,pair_gauge_raw,gauge_post);
+    } else used=0;
   }
   if (!used) {
     stats.map_rejected++;
@@ -240,10 +295,12 @@ std::vector<bool> Estimator::observeLandmarksBatch(const std::vector<Track> &tra
       h.block(0,index,2,3)=G;
       prior.constrainGauge(h);
       Eigen::Matrix2d S=h*prior.P*h.transpose();
-      S.diagonal().array()+=sigma*sigma;
+      const double camera_sigma=cfg.pixelSigma(u.camera);
+      S.diagonal().array()+=camera_sigma*camera_sigma;
       Eigen::LDLT<Eigen::Matrix2d> solver(S);
       if(!solver.isPositive()||r.norm()>8||r.dot(solver.solve(r))>9.21)continue;
-      H.middleRows(rows,2)=h;residual.segment<2>(rows)=r;rows+=2;
+      const double w=sigma/camera_sigma;
+      H.middleRows(rows,2)=w*h;residual.segment<2>(rows)=w*r;rows+=2;
       ++count[k];stereo[k]=stereo[k]||(u.camera!=camera[k]);
       if(cfg.diagnostic_ledger)diag_flags|=diagnosticCameraFlag(u.camera);
     }

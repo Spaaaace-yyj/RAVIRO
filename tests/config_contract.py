@@ -120,6 +120,30 @@ def main():
     only=load("p26t_msckf_only.yaml")
     assert only=={"landmarks_per_camera":0,"vision":{"mono_landmarks":0}}
     print("P26-T config contract PASS: fixed health/calibration/scheduling, four OpenCV threads")
+    u_overlay=load("p26u_robust_vision.yaml")
+    assert set(u_overlay)=={"pixel_sigma","landmarks_per_camera","compute","vision"}
+    assert u_overlay["landmarks_per_camera"]==18
+    assert set(u_overlay["compute"])=={"opencv_threads","preprocess_threads"}
+    assert u_overlay["compute"]=={"opencv_threads":4,"preprocess_threads":0}
+    uv=u_overlay["vision"]
+    assert set(uv)=={"mono_landmarks","feature_lifecycle","two_view_mono",
+        "anchored_triangulation","reference_jacobians","fixed_linearization",
+        "sparse_visual_covariance","mono_pixel_sigma","flow_consensus",
+        "robust_triangulation","robust_track_innovation","mono_parallax_gate",
+        "paired_landmark_update","batch_landmark_observations"}
+    assert uv["mono_landmarks"]==6 and uv["sparse_visual_covariance"] is True
+    assert all(uv[k] is False for k in ("feature_lifecycle","two_view_mono",
+        "anchored_triangulation","reference_jacobians","fixed_linearization",
+        "flow_consensus","robust_triangulation","robust_track_innovation",
+        "mono_parallax_gate","paired_landmark_update","batch_landmark_observations"))
+    assert u_overlay["pixel_sigma"]>0. and (uv["mono_pixel_sigma"]==-1. or
+        u_overlay["pixel_sigma"]<=uv["mono_pixel_sigma"]<=5.)
+    u=copy.deepcopy(original);merge(u,u_overlay)
+    for key in ("enable","timing","extrinsics","intrinsics","imu","reorder_ms","window"):
+        assert u[key]==original[key]
+    for key in ("visual_budget_ms","cpu_affinity","mono_min_period_ms","max_visual_lag_ms"):
+        assert u["compute"][key]==original["compute"][key]
+    print("P26-U config contract PASS: preserved health/IMU/calibration, three cameras, bounded compute")
 
 
 

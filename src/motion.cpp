@@ -503,6 +503,10 @@ void Estimate::eraseLandmark(size_t i) {
 Estimator::Estimator(Config c) : cfg(c) {
   if (!(cfg.accel_limit > 0 && cfg.gyro_limit > 0 && cfg.jerk > 0 &&
         cfg.angular > 0 && cfg.pixel_sigma > 0 &&
+        (cfg.mono_pixel_sigma == -1. || (std::isfinite(cfg.mono_pixel_sigma) &&
+           cfg.mono_pixel_sigma >= cfg.pixel_sigma && cfg.mono_pixel_sigma <= 5.)) &&
+        (!cfg.robust_track_innovation || cfg.visual_innovation_gate) &&
+        (!cfg.paired_landmark_update || !cfg.batch_landmark_observations) &&
         cfg.gyro_sigma > 0 && cfg.accel_sigma > 0 &&
         cfg.visual_gyro_bias_gain >= 0. && cfg.visual_gyro_bias_gain <= 1. &&
         cfg.gyro_bias_guard_band > 0. && cfg.gyro_bias_guard_band <= .01 &&

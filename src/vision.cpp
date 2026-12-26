@@ -45,7 +45,8 @@ bool planeSeed(const Estimate &s, const std::array<Camera, 4> &cams,
 bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
             const Track &tr, M &H, D &z, bool &stereo, bool &on_plane,
             bool allow_plane, double pixel_sigma, bool prefer_plane,
-            double gross_gate, const Config &cfg, bool &reference_used) {
+            double gross_gate, const Config &cfg, bool &reference_used, bool &parallax_rejected) {
+  parallax_rejected=false;
   reference_used=false;
   if (tr.reference_only || tr.size() < (cfg.two_view_mono ? 2u : 3u) ||
       tr.front().t == tr.back().t ||
@@ -88,12 +89,16 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
     X = A.ldlt().solve(b);
   }
   bool refined=false;
-  if (cfg.anchored_triangulation && !on_plane) {
-    std::vector<FeatureView> obs;
+  std::vector<FeatureView> obs;
+  if ((cfg.anchored_triangulation || cfg.robust_triangulation ||
+       (cfg.mono_parallax_gate && !stereo)) && !on_plane) {
     obs.reserve(views.size());
     for (const auto &v:views) obs.push_back({v.pose->rot*v.c->rot,
         v.pose->p+v.pose->rot*v.c->p,v.c,v.pixel});
-    refined=refineInverseDepth(obs,X);
+    if(cfg.anchored_triangulation||cfg.robust_triangulation)
+      refined=refineInverseDepth(obs,X,cfg.robust_triangulation?1.8*(pixel_sigma/cfg.pixel_sigma):0.);
+    // A failed robust refine is not a license to use an unvalidated fit.
+    if(cfg.robust_triangulation&&!refined)return false;
   }
   const int iterations=refined?1:4;
   const int pixels = 2 * int(views.size());
@@ -134,6 +139,10 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
     if (iter+1 < iterations)
       X += (G.transpose() * G).ldlt().solve(G.transpose() * r);
   }
+  if(cfg.mono_parallax_gate && !stereo && !on_plane &&
+      !sufficientMonoParallax(obs,X,pixel_sigma)) {
+    parallax_rejected=true;return false;
+  }
   if (!r.allFinite() ||
       r.head(pixels).cwiseAbs().maxCoeff() > (on_plane ? 4. : gross_gate) ||
       (on_plane && std::abs(r[pixels]) > 2. * pixel_sigma))
@@ -171,7 +180,7 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
   // Huber IRLS on each two-dimensional feature, followed by landmark
   // elimination.
   for (int k = 0; k < pixels; k += 2) {
-    double w = std::sqrt(1. / std::max(1., r.segment<2>(k).norm() / 1.8));
+    double w = std::sqrt(1. / std::max(1., r.segment<2>(k).norm() / (1.8*(pixel_sigma/cfg.pixel_sigma))));
     r.segment<2>(k) *= w;
     G.middleRows(k, 2) *= w;
     J.middleRows(k, 2) *= w;
@@ -215,6 +224,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
   M H(rows, n);
   D z(rows);
   std::vector<uchar> accepted(tracks.size(), 1);
+  std::vector<double> weights(tracks.size(),1.);
   const bool consistent_batch = cfg.transported_gauge || cfg.batch_gauge;
   const int passes = cfg.fixed_linearization ? 1 : 2;
   for (int pass = 0; pass < passes; pass++) {
@@ -230,7 +240,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       M J;
       D r, z;
       double gauge_raw=std::numeric_limits<double>::quiet_NaN();
-      bool stereo = false, on_plane = false, valid = false, geometry_failed = false, reference_used = false;
+      bool stereo = false, on_plane = false, valid = false, geometry_failed = false, reference_used = false, parallax_rejected=false;
     };
     std::vector<Result> results(tracks.size());
     // Both iterated passes linearize at one immutable state snapshot.
@@ -244,17 +254,22 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       auto &r = result.r;
       auto &stereo = result.stereo;
       auto &on_plane = result.on_plane;
+      const double sigma=cfg.pixelSigma(tr.front().camera);
+      const double whiten=cfg.pixel_sigma/sigma;
       if (!factor(s, cam, tr, J, r, stereo, on_plane,
                   allow_plane && tr.front().t >= stats.plane_since,
-                  cfg.pixel_sigma, !scale && !cfg.stereo_enabled(),
-                  cfg.visual_innovation_gate ? 6. : 15.,cfg,result.reference_used) &&
+                  sigma, !scale && !cfg.stereo_enabled(),
+                  cfg.visual_innovation_gate ? 6. : 15.,cfg,result.reference_used,result.parallax_rejected) &&
           !(on_plane &&
-            factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma, false,
-                   cfg.visual_innovation_gate ? 6. : 15.,cfg,result.reference_used))) {
+            factor(s, cam, tr, J, r, stereo, on_plane, false, sigma, false,
+                   cfg.visual_innovation_gate ? 6. : 15.,cfg,result.reference_used,result.parallax_rejected))) {
         if (!pass) result.geometry_failed = true;
         if (!pass && cfg.visual_innovation_gate) accepted[index] = 0;
         return;
       }
+      // Bring this camera's Jacobian and residual to the common pixel
+      // noise before prior gating, gauge projection and stacked QR.
+      if(whiten!=1.) {J*=whiten;r*=whiten;}
       if (pass) {
         if (on_plane) {
           M B0(3, 2), B1(3, 2);
@@ -307,20 +322,31 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
         // Wilson-Hilferty approximation to chi-square 99.9% threshold.
         const double threshold = dof * std::pow(1. - 2./(9.*dof) +
                                    3.0902*std::sqrt(2./(9.*dof)), 3);
-        if (!solve.isPositive() || !r.allFinite() ||
-            r.dot(solve.solve(r)) > threshold) {
+        const double nis=solve.isPositive()&&r.allFinite()?r.dot(solve.solve(r)):
+                         std::numeric_limits<double>::infinity();
+        if (!std::isfinite(nis) || nis<0. || nis > threshold) {
           accepted[index] = 0;
           return;
         }
+        if(cfg.robust_track_innovation&&!on_plane)
+          weights[index]=robustInnovationWeight(nis,int(dof));
+      }
+      if(cfg.robust_track_innovation&&weights[index]<1.) {
+        const double w=std::sqrt(weights[index]);
+        J*=w;r*=w;result.z*=w;
       }
       result.valid = true;
     });
     for (size_t index = 0; index < tracks.size(); ++index) {
       const auto &tr = tracks[index];
       const auto &result = results[index];
-      if (!pass && result.geometry_failed) ++stats.geometry_rejected;
+      if (!pass && result.geometry_failed) {
+        ++stats.geometry_rejected;
+        if(result.parallax_rejected)++stats.mono_parallax_rejected;
+      }
       else if (!pass && !accepted[index]) ++stats.innovation_rejected;
       if (!result.valid) continue;
+      if(commit&&final&&weights[index]<1.)++stats.robust_tracks;
       if(commit && cfg.diagnostic_ledger)
         for(const auto &sample:tr) diag_camera_flags|=diagnosticCameraFlag(sample.camera);
       const auto &J = result.J;

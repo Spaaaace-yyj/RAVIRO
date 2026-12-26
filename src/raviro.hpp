@@ -39,6 +39,14 @@ struct Config {
   bool feature_lifecycle = false, two_view_mono = false;
   bool anchored_triangulation = false, reference_jacobians = false;
   bool sparse_visual_covariance = false;
+  // P26-U: independent, default-off robust visual options.
+  bool flow_consensus = false, robust_triangulation = false;
+  bool robust_track_innovation = false, mono_parallax_gate = false;
+  bool paired_landmark_update = false;
+  // Fixed, per-camera measurement noise (px). Negative uses common sigma.
+  // Avoid treating a weak/down camera as calibrated to the same pixel error.
+  double mono_pixel_sigma = -1.;
+  double pixelSigma(int i) const {return i==2&&mono_pixel_sigma>0.?mono_pixel_sigma:pixel_sigma;}
   bool batch_landmark_observations = false; // common-prior updates for existing map points
   bool stereo_temporal_gate = false; // conservative metric temporal outlier validation
   double clone_horizon = .32;
@@ -125,7 +133,8 @@ struct RotationEvidence {
 };
 struct TrackTiming {
   double temporal_ms=0., detect_ms=0., stereo_ms=0., pnp_ms=0.;
-  unsigned reverse_skipped=0;
+  unsigned reverse_skipped=0, consensus_pruned=0;
+  double consensus_ms=0.;
 };
 struct Frontend {
   cv::Mat last;
@@ -138,7 +147,7 @@ struct Frontend {
   void track(double, int, const std::vector<cv::Mat> &,
              const std::vector<cv::Mat> &, int, std::vector<Track> &,
              const Camera *camera = nullptr, const Camera *right = nullptr,
-             const R *prediction = nullptr, int lk_threads = 1, double refill_ratio = 1., bool prune_reverse = false, bool temporal_gate = false);
+             const R *prediction = nullptr, int lk_threads = 1, double refill_ratio = 1., bool prune_reverse = false, bool temporal_gate = false, bool consensus_gate = false);
 };
 struct Clone : Pose {
   double t;
@@ -232,7 +241,8 @@ struct Stats {
   int init_samples = 0, init_resets = 0, tof_valid = 0, tof_inliers = 0;
   int visual_tracks = 0, visual_stereo = 0, visual_candidates = 0;
   uint64_t landmark_batches = 0, landmark_batch_rows = 0, stereo_temporal_pruned = 0;
-  std::array<uint64_t,3> track_segments{};
+  std::array<uint64_t,3> track_segments{}, flow_consensus_pruned{};
+  uint64_t robust_tracks=0, mono_parallax_rejected=0, paired_landmarks=0, paired_rejected=0;
   uint64_t two_view_factors=0, reference_factors=0, reference_fallbacks=0;
   uint64_t innovation_rejected = 0, geometry_rejected = 0,
            correction_rejected = 0;

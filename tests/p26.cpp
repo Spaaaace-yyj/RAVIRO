@@ -22,10 +22,20 @@ Pose truth(double t,int loops=2) {
 // corners and the floor. Same sensor inputs and images for every variant.
 struct Room {
   cv::Mat atlas;
-  Room() {
+  Room(bool tiles=false) {
     atlas=cv::Mat(640,640*6,CV_8UC1);
     cv::RNG rng(77); rng.fill(atlas,cv::RNG::UNIFORM,0,255);
     cv::GaussianBlur(atlas,atlas,{3,3},.6);
+    if(tiles) {
+      // Smooth, largely uniform ceramic floor; repetitive grout and two
+      // small intermittent textured patches. Walls/ceiling unchanged.
+      auto floor=atlas(cv::Rect(4*640,0,640,640));
+      cv::Mat textured=floor.clone();floor.setTo(170);
+      for(int x=0;x<640;x+=80)cv::line(floor,{x,0},{x,639},cv::Scalar(164),2);
+      for(int y=0;y<640;y+=80)cv::line(floor,{0,y},{639,y},cv::Scalar(164),2);
+      for(auto rect:{cv::Rect(310,270,85,85),cv::Rect(410,415,70,75)})
+        textured(rect).copyTo(floor(rect));
+    }
   }
   cv::Mat image(const Pose &p,const Camera &c) const {
     cv::Mat mapx(240,320,CV_32F),mapy(240,320,CV_32F),out;
@@ -76,7 +86,7 @@ struct Result {
       mono_fused=0, front_frames=0, max_clones=0, max_mono_landmarks=0;
   double yaw=0, max_yaw=0, closure=0, rmse=0, trace=0, p95_ms=0;
 };
-Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true,bool batched=false,bool temporal_gate=false,int candidate=-1) {
+Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true,bool batched=false,bool temporal_gate=false,int candidate=-1,int uvariant=-1,bool tiles=false,bool high_rate=false) {
   Config cfg=configuration(down);cfg.refill_ratio=refill;
   cfg.batch_landmark_observations=batched;cfg.stereo_temporal_gate=temporal_gate;
   if(stability) {
@@ -96,9 +106,24 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     cfg.reference_jacobians=candidate>=3;
     if(candidate==4) cfg.landmarks_per_camera=cfg.mono_landmarks=0;
   }
+  if(uvariant>=0) {
+    cfg.sparse_visual_covariance=true;cv::setNumThreads(4);
+    cfg.flow_consensus=uvariant==1||uvariant==2;
+    cfg.robust_triangulation=cfg.robust_track_innovation=cfg.mono_parallax_gate=uvariant==1||uvariant==3;
+    cfg.paired_landmark_update=uvariant==1||uvariant==4;
+    // Separate higher-baseline candidate, never part of the frozen A/B.
+    if(uvariant==5||uvariant==8) {cfg.window=18;cfg.track_update_sec=.18;cfg.mono_track_update_sec=.25;}
+    if(uvariant==6||uvariant==8)cfg.pixel_sigma=1.;
+    if(uvariant==7)cfg.pixel_sigma=1.3;
+    if(uvariant==9)cfg.mono_pixel_sigma=1.;
+    if(uvariant==10)cfg.mono_pixel_sigma=1.5;
+    if(uvariant==11){cfg.mono_pixel_sigma=1.;cfg.robust_triangulation=true;cfg.mono_parallax_gate=true;}
+    if(uvariant==12){cfg.pixel_sigma=1.;cfg.mono_pixel_sigma=1.5;}
+    if(uvariant==13){cfg.pixel_sigma=1.3;cfg.mono_pixel_sigma=1.8;}
+  }
   Estimator e(cfg); setup(e);
   std::vector<DiagnosticEvent> events; unsigned front_events=0,down_events=0,mixed_events=0;
-  Room room;cv::RNG rng(123);Result r;
+  Room room(tiles);cv::RNG rng(123);Result r;
   double ref_yaw=0.,ss=0.;int n=0; std::vector<double> times;
   using Clock=std::chrono::steady_clock;
   for(int i=0;i<=5200;++i) {
@@ -111,10 +136,10 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     e.imu(t,w,f);
     std::array<cv::Mat,3> frames;
     // 10 Hz front with deterministic burst drops; camera timestamps remain real.
-    const bool stereo_tick=stability?(i%20==0 && (i%240!=100)):i%8==0;
+    const bool stereo_tick=high_rate?(i%7==0):stability?(i%20==0 && (i%240!=100)):i%8==0;
     // Different corrected timestamps; no forced synchronization or copied
     // pixel/pose. Down-view never sees the front camera's same image.
-    const bool mono_tick=down&&(stability?i%24==3:i%12==3)&&t>=3.5;
+    const bool mono_tick=down&&(high_rate?i%18==3:stability?i%24==3:i%12==3)&&t>=3.5;
     const bool both_out=both_blind&&t>18.&&t<20.2;
     const bool front_blind=both_out||(occlusion&&t>8.4&&t<9.8);
     const bool down_blind=both_out||(occlusion&&t>15.2&&t<16.5);
@@ -163,6 +188,10 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
       <<" two_view="<<e.stats.two_view_factors<<" reference="<<e.stats.reference_factors<<"/"<<e.stats.reference_fallbacks
       <<" geom_reject="<<e.stats.geometry_rejected<<" innovation_reject="<<e.stats.innovation_rejected<<"\n";
   }
+  if(uvariant>=0)std::cout<<"P26U variant="<<uvariant<<" tiles="<<tiles<<" high_rate="<<high_rate
+    <<" consensus="<<e.stats.flow_consensus_pruned[0]<<"/"<<e.stats.flow_consensus_pruned[2]
+    <<" robust="<<e.stats.robust_tracks<<" parallax_reject="<<e.stats.mono_parallax_rejected
+    <<" paired="<<e.stats.paired_landmarks<<"/"<<e.stats.paired_rejected<<"\n";
   if(temporal_gate)std::cout<<"P26S stereo temporal pruned="<<e.stats.stereo_temporal_pruned<<"\n";
   if(batched) {check(e.stats.landmark_batches>0 && e.stats.landmark_batch_rows>0,"joint map updates exercised");
     std::cout<<"P26S map batches/rows="<<e.stats.landmark_batches<<"/"<<e.stats.landmark_batch_rows<<"\n";}
@@ -171,11 +200,16 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     std::cout<<"camera ledger events front/down/mixed="<<front_events<<"/"<<down_events<<"/"<<mixed_events<<"\n";
   }
   if(down) {
-    check(r.mono_fused>100,"independent mono pixels actually accepted");
+    check(r.mono_fused>(tiles?0:100),"independent mono pixels actually accepted");
     check(r.max_mono_landmarks<=e.cfg.mono_landmarks,"mono landmark quota");
     if(both_blind)check(r.lost>0,"total occlusion must expose actual LOST");
     else check(r.lost==0,"three-view replay must not lose tracking");
     if(occlusion)check(r.down_only_updates>5&&r.front_only_updates>5,"each camera contributes during other occlusion");
+  }
+  if(uvariant==7) {
+    // Same deterministic input and evaluation as candidate A/B table.
+    check(std::abs(r.yaw)<(tiles?1.:.25),"P26-U selected candidate relative yaw regression");
+    check(r.closure<(tiles?.16:.07)&&r.rmse<(tiles?.12:.05),"P26-U selected candidate position regression");
   }
   std::cout<<"P26 down="<<down<<" occlusion="<<occlusion<<" refill="<<refill<<" yaw="<<r.yaw<<" max_yaw="<<r.max_yaw
    <<" native="<<(performance&&native)<<" performance="<<performance<<" both_blind="<<both_blind<<" stability="<<stability<<" closure="<<r.closure<<" rmse="<<r.rmse<<" max_trace="<<r.trace<<" lost_ticks="<<r.lost
@@ -230,6 +264,12 @@ int main(int argc,char**argv) {
   try {
     if(argc>1&&std::string(argv[1])=="--bench"){flowTest(true);return 0;}
     if(argc>1&&std::string(argv[1])=="--refill"){replay(true,false,.85);return 0;}
+    if(argc>1&&std::string(argv[1])=="--p26u") {
+      const int variant=argc>2?std::stoi(argv[2]):7;
+      const std::string scene=argc>3?argv[3]:"tiles";
+      const bool tiles=scene=="tiles",blind=scene=="blind";
+      replay(true,!tiles,1.,true,blind,true,true,false,true,-1,variant,tiles,tiles||scene=="fast");return 0;
+    }
     if(argc>1&&std::string(argv[1])=="--p26t") {
       const int variant=argc>2?std::stoi(argv[2]):2;
       const bool blind=argc>3 && std::string(argv[3])=="blind";

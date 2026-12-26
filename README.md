@@ -1,11 +1,22 @@
 # RAVIRO
 
-## P26-T：OpenVINS 思路的特征生命周期与一次 MSCKF 更新（候选）
+## P26-U：当前待复测候选（重复定位精度）
+
+P26-T 真实同包闭合退化；回到 P26-S 混合路标和双次同 prior 更新。
+新的独立量测噪声模型、前端共识筛选、稳健三角化、低视差门控和双目配对更新
+均可消融，依据低纹理及遮挡合成回归选择默认；不再推荐 T-4。
+**VINS-Fusion 的较早测试已经使用新标定，用户报告 yaw <1°。**
+最新测试为笔记本输出录包，并非 A7Z 性能证据。
+在原 P26-S 五层配置之后追加 `p26u_robust_vision.yaml`，不再叠加 P26-T 配置。
+完整启动、真实对照、默认决策及回滚见 [P26-U 复核报告](docs/reviews/P26U_20261226.md)。
+仅离线回放 / 拆桨测试，不承诺实际 yaw 已达到目标。
+
+## P26-T：OpenVINS 思路的特征生命周期与一次 MSCKF 更新（历史候选）
 
 P26-S 同包 4 线程复测 0 LOST，末 yaw 10.20°、3D 闭合 1.53 m，尚未满足要求。
 新增特征分段/仅跟踪参考、下视合法两视因子、锚点逆深度、参考 clone Jacobian（非完整 FEJ）、
 稀疏观测计算和单次 MSCKF 更新。保留 4 OpenCV 线程、原健康/标定/排序。
-首选 T-4 MSCKF-only 实包试验（追加 `p26t_openvins_consistency.yaml` 和 `p26t_msckf_only.yaml`），
+当时建议 T-4 MSCKF-only 实包试验（现已否决作为默认）（追加 `p26t_openvins_consistency.yaml` 和 `p26t_msckf_only.yaml`），
 不代表已解决实机 yaw；混合路标 T-3 为对照。新增原生 OpenVINS 双目标定导出工具，
 完整启动、原始包对照与回滚见 [P26-T 复核报告](docs/reviews/P26T_20261226.md)。
 

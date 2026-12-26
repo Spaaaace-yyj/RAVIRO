@@ -2,6 +2,7 @@
 #include "parallel.hpp"
 #include "image_preprocess.hpp"
 #include "temporal_geometry.hpp"
+#include "flow_consensus.hpp"
 #include <algorithm>
 #include <chrono>
 #include <opencv2/imgproc.hpp>
@@ -157,7 +158,7 @@ static void stereoRotation(const Camera &c,const Camera &right,
 void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_pyramid,
                      const std::vector<cv::Mat> &right_pyramid, int limit,
                      std::vector<Track> &done,const Camera *camera,
-                     const Camera *right,const R *prediction,int lk_threads,double refill_ratio,bool prune_reverse,bool temporal_gate) {
+                     const Camera *right,const R *prediction,int lk_threads,double refill_ratio,bool prune_reverse,bool temporal_gate,bool consensus_gate) {
   using Clock=std::chrono::steady_clock;
   auto elapsed=[](Clock::time_point start){return std::chrono::duration<double,std::milli>(Clock::now()-start).count();};
   timing={};
@@ -197,6 +198,11 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
     if(!seed.empty() && std::count(ok.begin(),ok.end(),uchar(1))<.65*p.size())
       ok=flow(last_pyramid,current_pyramid,p,q,nullptr,lk_threads,prune_reverse,false,timing.reverse_skipped);
     timing.temporal_ms=elapsed(temporal_begin);
+    if(consensus_gate) {
+      const auto consensus_begin=Clock::now();
+      timing.consensus_pruned=pruneFlowConsensus(p,q,ok,img.size());
+      timing.consensus_ms=elapsed(consensus_begin);
+    }
     std::vector<double> displacement;
     for(size_t i=0;i<p.size();++i)if(ok[i])displacement.push_back(cv::norm(p[i]-q[i]));
     rotation.matches=int(displacement.size());
@@ -437,7 +443,8 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
                      cfg.featureLimit(i), finished[i],cfg.rotation_tracking?&cam[i]:nullptr,
                      cfg.rotation_tracking && i==0 && !usable[1].empty()?&cam[1]:nullptr,seed,
                      cfg.parallel_lk && (!parallel_tracking || i==1)?cfg.vision_threads:1,
-                     cfg.refill_ratio,cfg.prune_reverse_lk,cfg.stereo_temporal_gate);
+                     cfg.refill_ratio,cfg.prune_reverse_lk,cfg.stereo_temporal_gate,cfg.flow_consensus);
+      stats.flow_consensus_pruned[i]+=front[i].timing.consensus_pruned;
       stats.camera_timing[i]=front[i].timing;
       stats.camera_track_ms[i]=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }

@@ -1,5 +1,14 @@
 # 验证记录
 
+## P26-U：最新复盘及回归
+
+详见 [P26-U 报告](docs/reviews/P26U_20261226.md)，包含真实两圈同包闭合、低纹理高频模拟、遮挡及单模块消融。
+新增 p26u_robust_geometry：非平面/平面/纯旋转匹配验证、弱共识 fail-open、鲁棒逆深度、
+几何视差、噪声白化等价性、双眼不兼容/缺一眼、后验 PSD。
+p26u_smooth_floor、p26u_sparse_occlusion、p26u_total_occlusion 验证默认候选。
+真实同包图像、ROS2 节点与 A7Z 驱动+规划仍须复测，不把合成误差当实测。
+
+
 ## P26-T 回归（2026-12-26）
 
 新增 `p26t_segment_geometry`、`p26t_sparse_three_camera`、`p26t_total_occlusion`、
