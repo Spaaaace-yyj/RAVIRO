@@ -216,7 +216,7 @@ void Frontend::track(double time, int id, const std::vector<cv::Mat> &current_py
         done.push_back(std::move(tr));
         continue;
       }
-      tr.push_back({time, id, q[i]});
+      tr.appendFresh({time, id, q[i]});
       good.push_back(std::move(tr));
     }
   } else
@@ -529,6 +529,45 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
           it = f.tracks.erase(it);
           continue;
         }
+      } else if (cfg.feature_lifecycle && cfg.persistent_vision) {
+        // OpenVINS-inspired separation of image tracking from feature
+        // marginalization. An expired segment cannot re-enter fusion.
+        if (time-it->back().t > .25) {
+          if (!it->reference_only) done.push_back(std::move(*it));
+          it = f.tracks.erase(it);
+          continue;
+        }
+        if (!it->reference_only) {
+          const bool fresh = it->back().t == time;
+          // If multiple clones must leave on this tick, the age check
+          // also covers them. Never carry an unconsumed invalid clone.
+          const bool eviction = (int(prior.poses.size()) > cfg.window &&
+                                 it->front().t <= prior.poses.front().t) ||
+                                time-it->front().t >= cfg.clone_horizon;
+          const bool mature = fresh && time-it->front().t >=
+              cfg.trackAge(i)+.025*((it->id/3)%3);
+          bool promoted = false;
+          if (fresh && (mature || eviction) && time>=it->next_promotion) {
+            promoted = mapUpdate(*it,true);
+            it->next_promotion = time+.12;
+          }
+          if (promoted) {
+            it->erase(it->begin(),std::find_if(it->begin(),it->end(),
+                [time](const Sample &u){return u.t==time;}));
+          } else if (eviction || (mature && i==0 &&
+                                    it->size()>=3 && it->front().t!=it->back().t)) {
+            // Stereo can be finalized earlier; mono accumulates baseline
+            // until clone eviction or natural tracking loss. Keep only the
+            // latest pixels for KLT; appendFresh discards those before any
+            // new measurement is appended. Even rejected/budget-dropped
+            // segments are not reused.
+            if (it->size()>=2 && it->front().t!=it->back().t) {
+              done.push_back(*it);
+              ++stats.track_segments[i];
+            }
+            it->consumeSegment();
+          }
+        }
       } else if (cfg.async_tracks && !keep_anchor && it->back().t != time &&
                  !(int(prior.poses.size()) > cfg.window && it->front().t <= prior.poses.front().t) &&
                  !(time-it->front().t >= cfg.clone_horizon) &&
@@ -620,7 +659,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
   phase = Clock::now();
   done.erase(std::remove_if(done.begin(), done.end(),
                             [&](const Track &tr) {
-                              return prior.landmarkIndex(tr.id) >= 0;
+                              return tr.reference_only || prior.landmarkIndex(tr.id) >= 0;
                             }),
              done.end());
   pruneLandmarks();
@@ -650,7 +689,7 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
       int reserved=0;
       for (auto &tr:done) {
         if (reserved>=cfg.mono_factor_reserve) break;
-        if (tr.size()>=3 && tr.front().camera==2 && tr.front().t!=tr.back().t) {
+        if (tr.size()>=(cfg.two_view_mono?2u:3u) && tr.front().camera==2 && tr.front().t!=tr.back().t) {
           selected.push_back(std::move(tr));
           tr.clear();
           ++reserved;

@@ -967,6 +967,14 @@ class Node : public rclcpp::Node {
         << " decode_ms=" << decode_ms
         << " parallel_lk=" << f.cfg.parallel_lk
         << " parallel_rectify=" << parallel_rectify
+        << " feature_lifecycle=" << f.cfg.feature_lifecycle
+        << " two_view_mono=" << f.cfg.two_view_mono
+        << " anchored_triangulation=" << f.cfg.anchored_triangulation
+        << " reference_jacobians=" << f.cfg.reference_jacobians
+        << " sparse_visual_covariance=" << f.cfg.sparse_visual_covariance
+        << " track_segments=" << f.stats.track_segments[0] << "/" << f.stats.track_segments[1] << "/" << f.stats.track_segments[2]
+        << " two_view_factors=" << f.stats.two_view_factors
+        << " reference_factors=" << f.stats.reference_factors << "/" << f.stats.reference_fallbacks
         << " async_tracks=" << f.cfg.async_tracks
         << " blank_left=" << s.blank[0]
         << " blank_right=" << s.blank[1]
@@ -1251,6 +1259,13 @@ public:
     cfg.transported_gauge = startupParam("vision.transported_gauge", false);
     cfg.batch_gauge = startupParam("vision.batch_gauge", false);
     cfg.fixed_linearization = startupParam("vision.fixed_linearization", false);
+    cfg.feature_lifecycle = startupParam("vision.feature_lifecycle", false);
+    cfg.two_view_mono = startupParam("vision.two_view_mono", false);
+    cfg.anchored_triangulation = startupParam("vision.anchored_triangulation", false);
+    cfg.reference_jacobians = startupParam("vision.reference_jacobians", false);
+    cfg.sparse_visual_covariance = startupParam("vision.sparse_visual_covariance", false);
+    if(cfg.reference_jacobians && (!cfg.fixed_linearization || !cfg.batch_gauge || cfg.transported_gauge))
+      throw std::invalid_argument("reference_jacobians requires fixed_linearization and batch_gauge, not transported_gauge");
     cfg.gauge_reset = startupParam("vision.gauge_reset", true);
     cfg.gauge_reset_landmarks = startupParam("vision.gauge_reset_landmarks", true);
     cfg.gauge_reset_msckf = startupParam("vision.gauge_reset_msckf", true);

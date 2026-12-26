@@ -99,6 +99,28 @@ def main():
             del merged[group][key]
     assert merged == params, "P26-S changes base parameters"
     print("P26-S config contract PASS: frozen DS settings, optional prep/gate/landmark switches")
+    merge(merged, s_overlay)
+    original=copy.deepcopy(merged)
+    t_overlay=load("p26t_openvins_consistency.yaml")
+    assert set(t_overlay)=={"compute","vision"}
+    assert set(t_overlay["compute"])=={"opencv_threads","preprocess_threads"}
+    assert set(t_overlay["vision"])=={"feature_lifecycle","two_view_mono",
+        "anchored_triangulation","sparse_visual_covariance","fixed_linearization","reference_jacobians"}
+    merge(merged,t_overlay)
+    assert merged["compute"]["opencv_threads"]==4
+    assert merged["compute"]["preprocess_threads"]==0
+    assert all(merged["vision"][k] for k in t_overlay["vision"])
+    for group, entries in t_overlay.items():
+        for key in entries:
+            if key in original[group]:
+                merged[group][key]=original[group][key]
+            else:
+                del merged[group][key]
+    assert original==merged
+    only=load("p26t_msckf_only.yaml")
+    assert only=={"landmarks_per_camera":0,"vision":{"mono_landmarks":0}}
+    print("P26-T config contract PASS: fixed health/calibration/scheduling, four OpenCV threads")
+
 
 
 if __name__ == "__main__":

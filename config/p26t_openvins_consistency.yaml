@@ -1,0 +1,17 @@
+# P26-T candidate: append AFTER P26-S and its four base overlays.
+# Standalone replay / disarmed bench only; no change to health or calibration.
+raviro:
+  ros__parameters:
+    compute:
+      opencv_threads: 4
+      # P26-S real output indicated <50% of speculative preprocessing work
+      # produced consumed tickets. Measure this independently, do not assume
+      # that using more cores improves estimator deadlines.
+      preprocess_threads: 0
+    vision:
+      feature_lifecycle: true
+      two_view_mono: true
+      anchored_triangulation: true
+      sparse_visual_covariance: true
+      fixed_linearization: true
+      reference_jacobians: true

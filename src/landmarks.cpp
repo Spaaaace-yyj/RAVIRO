@@ -1,4 +1,5 @@
 #include "raviro.hpp"
+#include "feature_geometry.hpp"
 #include <algorithm>
 #include <unordered_set>
 namespace raviro {
@@ -57,9 +58,20 @@ bool Estimator::promote(const Track &tr) {
   if (A.determinant() < 1e-6 * tr.size() * tr.size() * tr.size())
     return false;
   V X = A.ldlt().solve(b);
+  bool refined=false;
+  if (cfg.anchored_triangulation) {
+    std::vector<FeatureView> views;
+    for (size_t i=0;i<tr.size();++i) {
+      const auto &c=cam[tr[i].camera]; const auto &pose=prior.poses[ids[i]];
+      views.push_back({pose.rot*c.rot,pose.p+pose.rot*c.p,&c,
+                       {tr[i].pixel.x,tr[i].pixel.y}});
+    }
+    refined=refineInverseDepth(views,X);
+  }
+  const int iterations=refined?1:4;
   M G(2 * tr.size(), 3), J = M::Zero(2 * tr.size(), prior.P.cols());
   D r(G.rows());
-  for (int iter = 0; iter < 4; ++iter) {
+  for (int iter = 0; iter < iterations; ++iter) {
     for (size_t i = 0; i < tr.size(); ++i) {
       Eigen::Matrix<double, 2, 3> g;
       Eigen::Matrix<double, 2, 6> j;
@@ -70,7 +82,7 @@ bool Estimator::promote(const Track &tr) {
       J.block(2 * i, prior.firstPose() + 6 * ids[i], 2, 6) = j;
       r.segment<2>(2 * i) = z;
     }
-    if (iter < 3)
+    if (iter+1 < iterations)
       X += (G.transpose() * G).ldlt().solve(G.transpose() * r);
   }
   if (!X.allFinite() || r.cwiseAbs().maxCoeff() > 2.5)

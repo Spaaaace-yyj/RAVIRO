@@ -76,7 +76,7 @@ struct Result {
       mono_fused=0, front_frames=0, max_clones=0, max_mono_landmarks=0;
   double yaw=0, max_yaw=0, closure=0, rmse=0, trace=0, p95_ms=0;
 };
-Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true,bool batched=false,bool temporal_gate=false) {
+Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true,bool batched=false,bool temporal_gate=false,int candidate=-1) {
   Config cfg=configuration(down);cfg.refill_ratio=refill;
   cfg.batch_landmark_observations=batched;cfg.stereo_temporal_gate=temporal_gate;
   if(stability) {
@@ -88,6 +88,13 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     cfg.parallel_lk=false;
     cfg.diagnostic_ledger=true;cfg.diagnostic_record_imu=false;
     cv::setNumThreads(native?3:1);
+  }
+  if(candidate>=0) cv::setNumThreads(4);
+  if(candidate>0) {
+    cfg.feature_lifecycle=cfg.two_view_mono=cfg.anchored_triangulation=cfg.sparse_visual_covariance=true;
+    cfg.fixed_linearization=candidate>=2;
+    cfg.reference_jacobians=candidate>=3;
+    if(candidate==4) cfg.landmarks_per_camera=cfg.mono_landmarks=0;
   }
   Estimator e(cfg); setup(e);
   std::vector<DiagnosticEvent> events; unsigned front_events=0,down_events=0,mixed_events=0;
@@ -148,6 +155,14 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
   check(solver.info()==Eigen::Success&&solver.eigenvalues().minCoeff()>-1e-8,"posterior PSD");
   check(r.max_clones<=e.cfg.window,"bounded clone budget");
   check(e.health()=="TRACKING"||e.health()=="DEGRADED","valid recovery after test");
+  if(candidate>0) {
+    check(e.stats.track_segments[0]>0 && e.stats.track_segments[2]>0,"feature segments exercised");
+    check(e.stats.two_view_factors>0,"two-view features exercised");
+    if(cfg.reference_jacobians)check(e.stats.reference_factors>0,"reference Jacobians exercised");
+    std::cout<<"P26T candidate="<<candidate<<" segments="<<e.stats.track_segments[0]<<"/"<<e.stats.track_segments[2]
+      <<" two_view="<<e.stats.two_view_factors<<" reference="<<e.stats.reference_factors<<"/"<<e.stats.reference_fallbacks
+      <<" geom_reject="<<e.stats.geometry_rejected<<" innovation_reject="<<e.stats.innovation_rejected<<"\n";
+  }
   if(temporal_gate)std::cout<<"P26S stereo temporal pruned="<<e.stats.stereo_temporal_pruned<<"\n";
   if(batched) {check(e.stats.landmark_batches>0 && e.stats.landmark_batch_rows>0,"joint map updates exercised");
     std::cout<<"P26S map batches/rows="<<e.stats.landmark_batches<<"/"<<e.stats.landmark_batch_rows<<"\n";}
@@ -215,6 +230,11 @@ int main(int argc,char**argv) {
   try {
     if(argc>1&&std::string(argv[1])=="--bench"){flowTest(true);return 0;}
     if(argc>1&&std::string(argv[1])=="--refill"){replay(true,false,.85);return 0;}
+    if(argc>1&&std::string(argv[1])=="--p26t") {
+      const int variant=argc>2?std::stoi(argv[2]):2;
+      const bool blind=argc>3 && std::string(argv[3])=="blind";
+      replay(true,true,1.,true,blind,true,true,false,true,variant);return 0;
+    }
     if(argc>1&&std::string(argv[1])=="--p26s-yaw"){replay(true,true,1.,true,false,true,true,false,true);return 0;}
     if(argc>1&&std::string(argv[1])=="--p26s-yaw-blind"){replay(true,true,1.,true,true,true,true,false,true);return 0;}
     if(argc>1&&std::string(argv[1])=="--p26s"){replay(true,true,1.,true,false,true,true,true);return 0;}

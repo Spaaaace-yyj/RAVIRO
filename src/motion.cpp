@@ -441,6 +441,7 @@ void Estimate::clone(double time) {
   c.t = time;
   c.rot = x.rot;
   c.p = x.p;
+  c.first.rot = c.rot; c.first.p = c.p; c.first_valid = true;
   poses.push_back(c);
   M augmented(n + 6, n + 6);
   augmented.topLeftCorner(k, k) = P.topLeftCorner(k, k);
@@ -514,6 +515,9 @@ Estimator::Estimator(Config c) : cfg(c) {
         cfg.track_update_sec >= .06 && cfg.track_update_sec <= .32 &&
         cfg.clone_horizon >= .32 && cfg.clone_horizon <= .60 &&
         (!cfg.retain_short_tracks || (cfg.async_tracks && cfg.persistent_vision)) &&
+        (!cfg.feature_lifecycle || (cfg.async_tracks && cfg.persistent_vision)) &&
+        (!cfg.reference_jacobians || (cfg.fixed_linearization && cfg.batch_gauge &&
+                                      !cfg.transported_gauge)) &&
         (!cfg.rolling_visual_evidence || (cfg.persistent_vision && cfg.visual_innovation_gate)) &&
         (!cfg.stereo_temporal_gate || (cfg.rotation_tracking && cfg.stereo_enabled())) &&
         (!cfg.batch_landmark_observations || (cfg.persistent_vision && cfg.visual_innovation_gate &&

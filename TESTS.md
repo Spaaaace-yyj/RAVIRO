@@ -1,5 +1,13 @@
 # 验证记录
 
+## P26-T 回归（2026-12-26）
+
+新增 `p26t_segment_geometry`、`p26t_sparse_three_camera`、`p26t_total_occlusion`、
+`p26t_msckf_only`、`p26t_msckf_only_total_occlusion` 及 P26-T 配置合同。
+合成对照、结果和 A7Z 验收/原版 OpenVINS 运行说明见 [P26-T 报告](docs/reviews/P26T_20261226.md)。
+Core 测试与 x86 回放不是实机精度证据。
+
+
 ## P26-S 候选测试（2026-12-26）
 
 独立分支 `p26s-pipeline-joint-landmarks`。见 [P26-S review](docs/reviews/P26S_20261226.md)。新增 `p26s_prepared_and_joint_landmark`（票据容量、取消、重置、非阻塞 fallback；同像素同步/后台全状态与 P 等价；联合路标相对 yaw、global yaw gauge、order、PSD；双目时序剔除的共识及深度不确定度门控），`p26s_sparse_camera` / `p26s_total_occlusion`（旧 P26 合成输入，启用联合路标；有小幅退化，默认关闭），`p26s_yaw_temporal_geometry` / `p26s_yaw_total_occlusion`（仅时序几何校验），Humble transport 新模式 `stereo_yaml_p26s`（实际消耗预处理结果）。测试结果及未测范围见报告；在 A7Z 未复测之前不能声称已消除 36.6s 缺口或提高真实 yaw。

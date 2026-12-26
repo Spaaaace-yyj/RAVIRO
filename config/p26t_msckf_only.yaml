@@ -1,0 +1,7 @@
+# Optional controlled comparison, load after p26t_openvins_consistency.yaml.
+# Structureless visual factors with no persistent point states (not upstream OpenVINS).
+raviro:
+  ros__parameters:
+    landmarks_per_camera: 0
+    vision:
+      mono_landmarks: 0

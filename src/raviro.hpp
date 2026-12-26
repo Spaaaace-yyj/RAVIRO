@@ -3,6 +3,7 @@
 #include "diagnostics.hpp"
 #include "visual_evidence.hpp"
 #include <array>
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <opencv2/core.hpp>
@@ -34,6 +35,10 @@ struct Config {
   int mono_factor_reserve = 0; // reserved slots when front and down compete
   bool async_tracks = false; // do not retire a live track on another camera tick
   bool retain_short_tracks = false, rolling_visual_evidence = false;
+  // P26-T: retain KLT continuity independently of consumed observations.
+  bool feature_lifecycle = false, two_view_mono = false;
+  bool anchored_triangulation = false, reference_jacobians = false;
+  bool sparse_visual_covariance = false;
   bool batch_landmark_observations = false; // common-prior updates for existing map points
   bool stereo_temporal_gate = false; // conservative metric temporal outlier validation
   double clone_horizon = .32;
@@ -97,6 +102,20 @@ struct Sample {
 struct Track : std::vector<Sample> {
   using std::vector<Sample>::vector;
   uint64_t id = 0;
+  // Last image pixels may remain for KLT/PnP only, NOT another EKF factor.
+  bool reference_only = false;
+  double next_promotion = -1.;
+  void consumeSegment() {
+    const double last = back().t;
+    erase(begin(), std::find_if(begin(), end(),
+                               [last](const Sample &u){ return u.t == last; }));
+    reference_only = true;
+    next_promotion = -1.;
+  }
+  void appendFresh(const Sample &sample) {
+    if (reference_only) { clear(); reference_only = false; }
+    push_back(sample);
+  }
 };
 struct RotationEvidence {
   double from = -1., to = -1., flow = -1., reprojection = -1., translation = -1.;
@@ -123,6 +142,9 @@ struct Frontend {
 };
 struct Clone : Pose {
   double t;
+  // Immutable pose when this camera-time state was augmented.
+  Pose first;
+  bool first_valid = false;
 };
 struct Landmark {
   uint64_t id;
@@ -210,6 +232,8 @@ struct Stats {
   int init_samples = 0, init_resets = 0, tof_valid = 0, tof_inliers = 0;
   int visual_tracks = 0, visual_stereo = 0, visual_candidates = 0;
   uint64_t landmark_batches = 0, landmark_batch_rows = 0, stereo_temporal_pruned = 0;
+  std::array<uint64_t,3> track_segments{};
+  uint64_t two_view_factors=0, reference_factors=0, reference_fallbacks=0;
   uint64_t innovation_rejected = 0, geometry_rejected = 0,
            correction_rejected = 0;
   V visual_dtheta = V::Zero(), visual_delta_bg = V::Zero(),

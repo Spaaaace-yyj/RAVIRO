@@ -1,5 +1,6 @@
 #include "raviro.hpp"
 #include "parallel.hpp"
+#include "feature_geometry.hpp"
 namespace raviro {
 namespace {
 struct View {
@@ -43,9 +44,12 @@ bool planeSeed(const Estimate &s, const std::array<Camera, 4> &cams,
 }
 bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
             const Track &tr, M &H, D &z, bool &stereo, bool &on_plane,
-            bool allow_plane, double pixel_sigma, bool prefer_plane = false,
-            double gross_gate = 15.) {
-  if (tr.size() < 3 || tr.front().t == tr.back().t)
+            bool allow_plane, double pixel_sigma, bool prefer_plane,
+            double gross_gate, const Config &cfg, bool &reference_used) {
+  reference_used=false;
+  if (tr.reference_only || tr.size() < (cfg.two_view_mono ? 2u : 3u) ||
+      tr.front().t == tr.back().t ||
+      (tr.size()==2 && tr.front().camera!=tr.back().camera))
     return false;
   std::vector<View> views;
   R A = R::Zero();
@@ -83,11 +87,20 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
       return false;
     X = A.ldlt().solve(b);
   }
+  bool refined=false;
+  if (cfg.anchored_triangulation && !on_plane) {
+    std::vector<FeatureView> obs;
+    obs.reserve(views.size());
+    for (const auto &v:views) obs.push_back({v.pose->rot*v.c->rot,
+        v.pose->p+v.pose->rot*v.c->p,v.c,v.pixel});
+    refined=refineInverseDepth(obs,X);
+  }
+  const int iterations=refined?1:4;
   const int pixels = 2 * int(views.size());
   const int m = pixels + int(on_plane), n = s.P.cols();
   M G(m, 3), J = M::Zero(m, n);
   D r(m);
-  for (int iter = 0; iter < 4; iter++) {
+  for (int iter = 0; iter < iterations; iter++) {
     int row = 0;
     for (auto &view : views) {
       const auto &c = *view.c;
@@ -118,13 +131,43 @@ bool factor(const Estimate &s, const std::array<Camera, 4> &cams,
       J(pixels, 23) = w;
       r[pixels] = -w * (normal.dot(X) + s.d);
     }
-    if (iter < 3)
+    if (iter+1 < iterations)
       X += (G.transpose() * G).ldlt().solve(G.transpose() * r);
   }
   if (!r.allFinite() ||
       r.head(pixels).cwiseAbs().maxCoeff() > (on_plane ? 4. : gross_gate) ||
       (on_plane && std::abs(r[pixels]) > 2. * pixel_sigma))
     return false;
+  // Optional first-estimate clone geometry with a current residual.
+  // Keep the point local to its anchor. If any reference is too far from
+  // the nominal measurement, use the complete current Jacobian instead.
+  if (cfg.reference_jacobians && cfg.fixed_linearization && !on_plane &&
+      std::all_of(views.begin(),views.end(),[](const View &v){return v.pose->first_valid;})) {
+    const auto &a=*views.front().pose;
+    const V Xref=a.first.p+a.first.rot*a.rot.transpose()*(X-a.p);
+    M Gr=G,Jr=J;
+    bool good=true; int row=0;
+    for (const auto &v:views) {
+      Eigen::Matrix<double,2,3> g,j;
+      Eigen::Vector2d pixel;
+      if (!referenceProjection(*v.pose,*v.c,Xref,g,j,pixel) ||
+          (pixel-(v.pixel-r.segment<2>(row))).norm()>20.) {
+        good=false; break;
+      }
+      Gr.middleRows(row,2)=g;
+      Jr.block<2,3>(row,v.index)=j;
+      Jr.block<2,3>(row,v.index+3)=-g;
+      row+=2;
+    }
+    if (good) {G.swap(Gr);J.swap(Jr);reference_used=true;}
+  }
+  // Guard rank explicitly, especially for a scalar two-view null-space.
+  if (cfg.two_view_mono || cfg.reference_jacobians) {
+    const R info=G.transpose()*G;
+    Eigen::LDLT<R> rank(info);
+    if (!rank.isPositive() || rank.vectorD().minCoeff()<1e-8 ||
+        !rank.vectorD().allFinite()) return false;
+  }
   // Huber IRLS on each two-dimensional feature, followed by landmark
   // elimination.
   for (int k = 0; k < pixels; k += 2) {
@@ -187,7 +230,7 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       M J;
       D r, z;
       double gauge_raw=std::numeric_limits<double>::quiet_NaN();
-      bool stereo = false, on_plane = false, valid = false, geometry_failed = false;
+      bool stereo = false, on_plane = false, valid = false, geometry_failed = false, reference_used = false;
     };
     std::vector<Result> results(tracks.size());
     // Both iterated passes linearize at one immutable state snapshot.
@@ -204,10 +247,10 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       if (!factor(s, cam, tr, J, r, stereo, on_plane,
                   allow_plane && tr.front().t >= stats.plane_since,
                   cfg.pixel_sigma, !scale && !cfg.stereo_enabled(),
-                  cfg.visual_innovation_gate ? 6. : 15.) &&
+                  cfg.visual_innovation_gate ? 6. : 15.,cfg,result.reference_used) &&
           !(on_plane &&
             factor(s, cam, tr, J, r, stereo, on_plane, false, cfg.pixel_sigma, false,
-                   cfg.visual_innovation_gate ? 6. : 15.))) {
+                   cfg.visual_innovation_gate ? 6. : 15.,cfg,result.reference_used))) {
         if (!pass) result.geometry_failed = true;
         if (!pass && cfg.visual_innovation_gate) accepted[index] = 0;
         return;
@@ -253,7 +296,11 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       }
       if (!consistent_batch) result.z=r+J*delta;
       if (!pass && cfg.visual_innovation_gate) {
-        M S = J * base.P * J.transpose();
+        M S;
+        if (cfg.sparse_visual_covariance) {
+          const auto Hm=J.middleCols(21,gauge_dim);
+          S=(Hm*base.P.block(21,21,gauge_dim,gauge_dim))*Hm.transpose();
+        } else S=J*base.P*J.transpose();
         S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
         Eigen::LDLT<M> solve(S);
         const double dof = r.size();
@@ -318,7 +365,12 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
     D y = qr.householderQ().adjoint() * z.head(k);
     if (commit && cfg.diagnostic_ledger)
       diag_gauge_post=(B.middleCols(21,gauge_dim)*N).norm();
-    M C = base.P * B.transpose(), S = B * C;
+    M C,S;
+    if (cfg.sparse_visual_covariance) {
+      const auto Bm=B.middleCols(21,d);
+      C=base.P.middleCols(21,d)*Bm.transpose();
+      S=Bm*C.middleRows(21,d);
+    } else { C=base.P*B.transpose(); S=B*C; }
     S.diagonal().array() += cfg.pixel_sigma * cfg.pixel_sigma;
     Eigen::LDLT<M> solve(S);
     if (!solve.isPositive()) {
@@ -351,6 +403,14 @@ void Estimator::fuse(Estimate &s, const std::vector<Track> &tracks,
       s.P.noalias() -= C * KT;
       base.limitGyroBiasGain(KT,S,bias_gain,&s.P);
       s.P = ((s.P + s.P.transpose()) * .5).eval();
+      if (final) for (size_t i=0;i<tracks.size();++i) if(results[i].valid) {
+        if(cfg.two_view_mono && tracks[i].size()==2 && !results[i].on_plane)
+          ++stats.two_view_factors;
+        if(cfg.reference_jacobians && !results[i].on_plane) {
+          if(results[i].reference_used) ++stats.reference_factors;
+          else ++stats.reference_fallbacks;
+        }
+      }
       stats.visual_tracks += current;
       stats.visual_stereo += now_stereo;
       stats.visual_plane += planar;

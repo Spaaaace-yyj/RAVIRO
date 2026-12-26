@@ -1,5 +1,15 @@
 # RAVIRO v0.1 实现说明
 
+## P26-T：特征生命周期与参考线性化
+
+见 [P26-T 设计/数学/测试](docs/reviews/P26T_20261226.md)。
+KLT reference-only 像素不进入下一 EKF 段，合法两视单目轨迹消元得到一行运动约束，
+锚点逆深度 LM 保留几何门控；可选 clone immutable reference Jacobian 经当前右扰动映射，
+用当前残差、共同先验单次 MSCKF 更新，并保留当前 gauge 投影。
+这不是完整 OpenVINS FEJ，不重新启用长期 transported gauge，不锁 yaw；
+不改变混合 IMU、健康阈值、ToF 或像素消费规则。可经第二层关闭持久路标比较估计一致性/CPU。
+
+
 ## P26-S：分阶段并行、双目时序校验与可选共同先验观测
 
 - 仅不可变 YAML 相机校正图与原始图像 buffer 可提前传给 ImagePrepPool。后台产生同一 OpenCV 去畸变和 19×19、3 层 LK 金字塔；票据与消息身份绑定，双目配对同步搬移票据。每路最多 3 个有效票据，最多 3 个后台线程，过时/重置/失效的投机结果取消，原图仍按原始排序/预算规则处理。估计器从不等待后台：未完成或出错即走原同步路径。动态 CameraInfo/TF、ToF 不参加投机。OpenCV 全局线程上限不在 worker 中动态修改。
