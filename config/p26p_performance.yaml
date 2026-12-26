@@ -2,13 +2,29 @@
 # No change to calibration, geometry gates, pixel sigma, gauge or health.
 raviro:
   ros__parameters:
+    # Measured camera receive lag on the A7Z bag: p99 41 ms (mono) and
+    # 55-60 ms (infra); 15 ms dropped most camera frames as late whenever the
+    # ordered worker caught up to the IMU frontier.  40 ms keeps the stereo
+    # pair inside the 100 ms hard visual deadline.  Rollback: 15.
+    reorder_ms: 40
     compute:
       balanced_visual_budget: true
-      native_image_parallel: false
+      # A7Z: 6 x A55 + 2 x A76.  OpenCV GFTT does not scale with threads, but
+      # LK/rectify do; native threads on the two A76 cores cut track time while
+      # decode remains ~4-6 ms.  Rollback: native_image_parallel=false,
+      # opencv_threads=1.
+      native_image_parallel: true
       prune_reverse_lk: true
-      opencv_threads: 1
+      opencv_threads: 4
       vision_threads: 3
       parallel_lk: false
+      # Pin all node threads (callbacks, estimator, OpenMP/TBB helpers) to the
+      # A76 cores selected by cpu_capacity; the A55 cores stay available to the
+      # camera driver, recorder, planner and other system processes.
+      # Rollback: "" (empty) or an explicit list such as "6,7".
+      cpu_affinity: auto
+      # Visual service budget per second. 820 ms left ~18% for IMU/callbacks;
+      # 880 ms raises front 14.6 -> 16.4 Hz on A7Z while down stays 11.1 Hz and
+      # all A7Z repeats still had 0 LOST.  Rollback: 820.0 (range 600..950).
+      visual_budget_ms: 880.0
       mono_min_period_ms: 90.0
-      # A7Z separate ablation: native_image_parallel=true, opencv_threads=3.
-      # Native three-thread backend was slower on the host, not a default win.

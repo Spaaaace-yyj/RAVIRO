@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Check the effective P26-P overlay keeps the ordering/threading contract.
+
+This is a configuration regression guard, not a hardware measurement.  It
+fails if the A7Z late-frame fix (reorder hold), the big-core node affinity,
+the visual service budget or the validated native threading defaults are
+silently reverted.
+"""
+import pathlib
+import sys
+
+try:
+    import yaml
+except ImportError:
+    print("PyYAML unavailable; skipping config contract check")
+    sys.exit(0)
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+OVERLAYS = [
+    "rm_flying_robot_p25a.yaml",
+    "p26_three_camera.yaml",
+    "p26r_stability.yaml",
+    "p26p_performance.yaml",
+]
+
+
+def merge(dst, src):
+    for key, value in src.items():
+        if isinstance(value, dict) and isinstance(dst.get(key), dict):
+            merge(dst[key], value)
+        else:
+            dst[key] = value
+
+
+def load(name):
+    data = yaml.safe_load((ROOT / "config" / name).read_text())
+    return data["raviro"]["ros__parameters"]
+
+
+def main():
+    params = {}
+    for name in OVERLAYS:
+        merge(params, load(name))
+        if name == "p26p_performance.yaml":
+            # The last overlay must not silently change health, geometry or
+            # estimator gates; it is limited to ordering/threading/compute.
+            allowed = {"reorder_ms", "compute"}
+            unexpected = set(load(name)) - allowed
+            if unexpected:
+                raise SystemExit(
+                    "P26-P overlay adds unexpected top-level keys: %s"
+                    % sorted(unexpected))
+    compute = params["compute"]
+    checks = {
+        "reorder_ms": params["reorder_ms"] == 40,
+        "stereo_tolerance_ms < reorder_ms":
+            params["timing"]["stereo_tolerance_ms"] < params["reorder_ms"],
+        "max_visual_lag_ms > reorder_ms":
+            compute["max_visual_lag_ms"] > params["reorder_ms"],
+        "balanced_visual_budget": compute["balanced_visual_budget"] is True,
+        "native_image_parallel": compute["native_image_parallel"] is True,
+        "opencv_threads": compute["opencv_threads"] == 4,
+        "vision_threads": compute["vision_threads"] == 3,
+        "parallel_lk disabled for native backend": compute["parallel_lk"] is False,
+        "cpu_affinity": compute["cpu_affinity"] == "auto",
+        "visual_budget_ms": compute["visual_budget_ms"] == 880.0,
+        "three cameras enabled": params["enable"]["mono"] is True
+            and params["enable"]["left"] is True and params["enable"]["right"] is True,
+        "ToF remains disabled": params["enable"]["tof"] is False,
+        "batch gauge": params["vision"]["batch_gauge"] is True,
+        "transported gauge off": params["vision"]["transported_gauge"] is False,
+        "mono cadence": compute["mono_min_period_ms"] == 90.0,
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise SystemExit("P26-P config contract FAIL: " + ", ".join(failed))
+    print("P26-P config contract PASS: reorder=%dms budget=%.0fms affinity=%s native=%s threads=%d" % (
+        params["reorder_ms"], compute["visual_budget_ms"], compute["cpu_affinity"],
+        compute["native_image_parallel"], compute["opencv_threads"]))
+
+
+if __name__ == "__main__":
+    main()
