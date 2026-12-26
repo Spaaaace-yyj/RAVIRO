@@ -1,4 +1,5 @@
 #include "raviro.hpp"
+#include "p27_capture.hpp"
 #include "calibration.hpp"
 #include "cpu_affinity.hpp"
 #include "image_preprocess.hpp"
@@ -67,6 +68,7 @@ class Node : public rclcpp::Node {
     return poseFromMatrix(startupParam(name, std::vector<double>{}), name);
   }
   Estimator filter;
+  p27::Capture p27_capture;
   std::ofstream ledger_file;
   std::vector<DiagnosticEvent> ledger_events;
   bool ledger_open = false;
@@ -432,6 +434,10 @@ class Node : public rclcpp::Node {
       "stereo_left_optical_frame", "stereo_right_optical_frame",
       "mono_optical_frame", "tof_optical_frame"};
   void reset() {
+    if(p27_capture.active()) {
+      p27_capture.abort("time_reset");
+      RCLCPP_WARN(get_logger(),"[P27] capture invalidated by time reset");
+    }
     drainDiagnostics();
     filter = Estimator(cfg);
     {
@@ -650,6 +656,8 @@ class Node : public rclcpp::Node {
       last_gyro = V(g.x, g.y, g.z);
       last_accel = V(a.x, a.y, a.z);
       filter.imu(time, last_gyro, last_accel);
+      if(p27_capture.active() && !p27_capture.imu(time,last_gyro,last_accel,filter))
+        RCLCPP_WARN(get_logger(),"[P27] capture stopped (I/O or capacity failure)");
     }
     std::array<cv::Mat, 3> frames;
     std::array<ImagePyramid,3> prepared;
@@ -734,6 +742,12 @@ class Node : public rclcpp::Node {
       // A diagnostic failure must not reset or invalidate the estimator.
       filter.images(time, frames,debug_mask,&prepared);
       visual_ms = elapsed(began) * 1000;
+      if(p27_capture.active()) {
+        unsigned mask=0;
+        for(int i=0;i<3;++i)if(!frames[i].empty()&&cfg.camera_enabled[i])mask|=1u<<i;
+        if(mask&&!p27_capture.frame(time,mask,filter))
+          RCLCPP_WARN(get_logger(),"[P27] capture stopped (I/O or capacity failure)");
+      }
       if(debug_mask) {
         try { publishDebug(stamp,debug_mask); }
         catch(const std::exception &e) {
@@ -1376,6 +1390,14 @@ public:
     cfg.diagnostic_capacity = size_t(ledger_capacity);
     cfg.diagnostic_record_imu =
         startupParam("diagnostics.record_imu", true);
+    const auto p27_path=startupParam("p27.capture_path",std::string(""));
+    cfg.p27_capture=!p27_path.empty();
+    if(cfg.p27_capture) {
+      if(cfg.tof_enabled)throw std::invalid_argument("P27-A capture requires enable.tof=false");
+      if(p27_path==ledger_path)throw std::invalid_argument("P27 capture and ledger paths must differ");
+      p27_capture.open(p27_path,cfg);
+      RCLCPP_WARN(get_logger(),"[P27] OFFLINE ONLY pixel/IMU capture: %s",p27_path.c_str());
+    }
     filter = Estimator(cfg);
     if (cfg.diagnostic_ledger) {
       ledger_file.open(ledger_path, std::ios::binary | std::ios::trunc);
@@ -1585,6 +1607,7 @@ public:
     ingress_cv.notify_one();
     if (worker.joinable()) worker.join();
     prep_pool.stop();
+    p27_capture.finish();
     drainDiagnostics();
     if (ledger_file.is_open())
       ledger_file.close();

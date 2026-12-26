@@ -1,10 +1,12 @@
+> 2026-12-26 最新决策：先读 [P27-A 复核](reviews/P27A_20261226.md) 和 [分支索引](BRANCHES.md)。P26-U `77f1432d099df9265ecf188269e92aa5d727525f` 为当前冻结实测滤波基线，独立 `p27a-fixed-lag` 为非线性后端候选（只离线）。ToF 优先完成原始观测、zone/时间戳/标定及可重复模型；后续由主设计选择图优化因子还是独立 ESKF 候选。本文 P27.1/2 原为 ESKF 路线历史设计，不能直接在 P27-A 中开启 ToF 或删除互斥检查。并行开发须用户确认父 SHA，单独分支，不改主候选。
+
 > 2026-12-25 更新：用户尚未交接 DeepSeek。先完成 P26-P 复核；后续接手时从用户确认的冻结 SHA 创建候选，而不是自行选未验收版本。
 
 # DeepSeek 后续工作：P27 ToF 融合与稳定性/性能
 
 ## 0. 前提和权限
 
-主设计/最终复核为 ChatGPT，DeepSeek 提交独立候选；用户做原始输入录包与台架验证。在 `p26r-stereo-priority-recovery` 的明确 SHA 上建 `deepseek/p27-tof-<topic>`，不要改写/合并任何既有分支。先读 AGENTS、README、ALGORITHM、TESTS、DEVELOPMENT_HANDOFF、P26/P26R review。**P26-R 已完成同包回放，LOST 消失但下视严重饥饿、位置/yaw 仍偏；P26-P 是尚待 A7Z 实测的后续候选。当前不要宣称已通过或把 ToF 加上后掩盖视觉退化。** 先独立评估并保留 P26-R 作为 ToF-off 基线。无权限更改实物标定、飞控、不擅自下载依赖、不直接闭环飞行。
+主设计/最终复核为 ChatGPT，DeepSeek 提交独立候选；用户做原始输入录包与台架验证。在用户确认的 P26-U 或 P27-A 明确 SHA 上建 `deepseek/p27-tof-<topic>`，不要改写/合并任何既有分支。先读 AGENTS、README、ALGORITHM、TESTS、DEVELOPMENT_HANDOFF、P26/P26R review。**P26-R 已完成同包回放，LOST 消失但下视严重饥饿、位置/yaw 仍偏；P26-P 是尚待 A7Z 实测的后续候选。当前不要宣称已通过或把 ToF 加上后掩盖视觉退化。** 先独立评估并保留 P26-U（或同 SHA P27-A）作为 ToF-off 基线。无权限更改实物标定、飞控、不擅自下载依赖、不直接闭环飞行。
 
 ## 1. 现状与风险
 

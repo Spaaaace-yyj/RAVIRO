@@ -1,5 +1,9 @@
 # 验证记录
 
+## P27-A：独立图优化第一阶段
+`p27_fixed_lag_math_and_trajectory`：预积分、bias/重投影数值差分、相对 gauge、SPD/PSD、轨迹闭合、LM 降代价、像素及窗口有界，IMU gap/clip 拒绝。`p27_capture_replay_contract` CLI 三目/双目同源与损坏文件实验、P26-U 默认关闭采集回归见 [P27-A 报告](docs/reviews/P27A_20261226.md)。
+`p26_test --p27-capture /tmp/new_features.txt tiles` 可从现有低纹理图像渲染 fixture 提取 KLT+IMU，再用 `raviro_p27_replay` 对比；这是合成测试，非真实录包。禁止用 .partial 文件评价完整轨迹。当前 x86 core 测试可复现，ROS2/Humble 节点、实际 bag 和 A7Z 性能待用户复核。
+
 ## P26-U：最新复盘及回归
 
 详见 [P26-U 报告](docs/reviews/P26U_20261226.md)，包含真实两圈同包闭合、低纹理高频模拟、遮挡及单模块消融。

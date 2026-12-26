@@ -1,4 +1,5 @@
 #include "raviro.hpp"
+#include "p27_capture.hpp"
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 #include <algorithm>
@@ -86,7 +87,7 @@ struct Result {
       mono_fused=0, front_frames=0, max_clones=0, max_mono_landmarks=0;
   double yaw=0, max_yaw=0, closure=0, rmse=0, trace=0, p95_ms=0;
 };
-Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true,bool batched=false,bool temporal_gate=false,int candidate=-1,int uvariant=-1,bool tiles=false,bool high_rate=false) {
+Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,bool both_blind=false,bool performance=false,bool native=true,bool batched=false,bool temporal_gate=false,int candidate=-1,int uvariant=-1,bool tiles=false,bool high_rate=false,const char* capture_path=nullptr) {
   Config cfg=configuration(down);cfg.refill_ratio=refill;
   cfg.batch_landmark_observations=batched;cfg.stereo_temporal_gate=temporal_gate;
   if(stability) {
@@ -121,7 +122,10 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     if(uvariant==12){cfg.pixel_sigma=1.;cfg.mono_pixel_sigma=1.5;}
     if(uvariant==13){cfg.pixel_sigma=1.3;cfg.mono_pixel_sigma=1.8;}
   }
+  cfg.p27_capture=capture_path!=nullptr;
   Estimator e(cfg); setup(e);
+  p27::Capture capture;
+  if(capture_path)capture.open(capture_path,cfg);
   std::vector<DiagnosticEvent> events; unsigned front_events=0,down_events=0,mixed_events=0;
   Room room(tiles);cv::RNG rng(123);Result r;
   double ref_yaw=0.,ss=0.;int n=0; std::vector<double> times;
@@ -134,6 +138,7 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     V f=p.rot.transpose()*((b.p-2*p.p+a.p)/(eps*eps)+9.81*V::UnitZ())+V(.015,-.02,.01);
     for(int j=0;j<3;++j){w[j]+=rng.gaussian(.002);f[j]+=rng.gaussian(.03);}
     e.imu(t,w,f);
+    if(capture_path)check(capture.imu(t,w,f,e),"P27 capture IMU");
     std::array<cv::Mat,3> frames;
     // 10 Hz front with deterministic burst drops; camera timestamps remain real.
     const bool stereo_tick=high_rate?(i%7==0):stability?(i%20==0 && (i%240!=100)):i%8==0;
@@ -148,6 +153,10 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     if(mono_tick) frames[2]=down_blind?cv::Mat::zeros(240,320,CV_8U):room.image(p,e.cam[2]);
     if(stereo_tick||mono_tick) {
       auto start=Clock::now();e.images(t,frames);
+      if(capture_path) {
+        unsigned mask=(stereo_tick?3u:0u)|(mono_tick?4u:0u);
+        check(capture.frame(t,mask,e),"P27 capture pixels");
+      }
       if(performance) {
         e.diagnostics.drain(events);
         for(const auto &event:events) {
@@ -172,6 +181,7 @@ Result replay(bool down,bool occlusion,double refill=1.,bool stability=false,boo
     ss+=r.closure*r.closure;++n;r.lost+=(e.health()=="LOST");
     r.trace=std::max(r.trace,e.output.P.block<3,3>(3,3).trace());
   }
+  capture.finish();
   r.rmse=std::sqrt(ss/n);std::sort(times.begin(),times.end());r.p95_ms=times[size_t(.95*(times.size()-1))];
   r.mono_frames=int(e.stats.camera_frames[2]);r.mono_fused=int(e.stats.camera_fused_tracks[2]);
   r.front_frames=int(e.stats.camera_frames[0]);
@@ -264,6 +274,11 @@ int main(int argc,char**argv) {
   try {
     if(argc>1&&std::string(argv[1])=="--bench"){flowTest(true);return 0;}
     if(argc>1&&std::string(argv[1])=="--refill"){replay(true,false,.85);return 0;}
+    if(argc>2&&std::string(argv[1])=="--p27-capture") {
+      const std::string scene=argc>3?argv[3]:"tiles";
+      const bool tiles=scene=="tiles",blind=scene=="blind";
+      replay(true,!tiles,1.,true,blind,true,true,false,true,-1,7,tiles,tiles,argv[2]);return 0;
+    }
     if(argc>1&&std::string(argv[1])=="--p26u") {
       const int variant=argc>2?std::stoi(argv[2]):7;
       const std::string scene=argc>3?argv[3]:"tiles";

@@ -323,6 +323,7 @@ cv::Mat drawEye(const cv::Mat &frame,const std::vector<DebugPoint> &points,
 void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsigned debug_mask,
                        const std::array<std::vector<cv::Mat>,3> *prepared) {
   debug_images={};
+  p27_pixels.clear();
   if (!ready)
     return;
   ++diag_frame_seq;
@@ -506,6 +507,10 @@ void Estimator::images(double time, const std::array<cv::Mat, 3> &frames, unsign
         stats.angular_static=gyro_guard.staticReady(time);
       }
     }
+    if (cfg.p27_capture)
+      for (const auto &tr : f.tracks)
+        for (auto it=tr.rbegin();it!=tr.rend()&&it->t==time;++it)
+          p27_pixels.push_back({tr.id,it->camera,it->pixel});
     if (debug_mask)
       for (const auto &tr : f.tracks)
         snapshotTrack(tr,time,prior.landmarkIndex(tr.id)>=0,debug_mask,debug_points,debug_links);

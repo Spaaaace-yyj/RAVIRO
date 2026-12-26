@@ -1,6 +1,9 @@
 # RAVIRO
 
-## P26-U：当前待复测候选（重复定位精度）
+## P27-A：固定滞后非线性后端（当前开发候选）
+P26-U 真三目 U03 同包第二圈相对第一圈 XY 0.553m、3D 0.784m、Yaw 10.35°，仍未达到 VINS-Fusion 新外参 yaw <1°。保持 [P26-U 冻结分支](https://github.com/Spaaaace-yyj/RAVIRO/tree/p26u-robust-vision)，独立 `p27a-fixed-lag`（[分支索引](docs/BRANCHES.md)），新增默认关闭的像素/IMU 采集与独立 `raviro_p27_replay` 非线性滑窗。不是在线主估计器，不发布 odometry/TF、不修改 LOST/标定。先用同一个录包做双目/三目、窗口消融，详细启动指令、分支规则、数据格式与验收见 [P27-A 报告](docs/reviews/P27A_20261226.md)。
+
+## P26-U：冻结实测基线（重复定位精度）
 
 P26-T 真实同包闭合退化；回到 P26-S 混合路标和双次同 prior 更新。
 新的独立量测噪声模型、前端共识筛选、稳健三角化、低视差门控和双目配对更新

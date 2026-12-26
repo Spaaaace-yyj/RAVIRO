@@ -97,6 +97,7 @@ struct Config {
   int max_factor_tracks = 80;
   std::array<bool, 3> camera_enabled{true, true, true};
   bool tof_enabled = true;
+  bool p27_capture = false; // replay-only pre-fusion pixel snapshot
   bool stereo_enabled() const { return camera_enabled[0] && camera_enabled[1]; }
 };
 struct State : Pose {
@@ -310,6 +311,8 @@ struct Estimator {
   };
   void images(double, const std::array<cv::Mat, 3> &, unsigned debug_mask = 0,
               const std::array<std::vector<cv::Mat>,3> *prepared = nullptr);
+  struct RawPixel { uint64_t id; int camera; cv::Point2f pixel; };
+  std::vector<RawPixel> p27_pixels; // current-time pixels only, before EKF gating
   FrontendDebug debug_images; // bounded to latest requested frame; no fusion input
   HealthReport healthReport() const;
   std::string health() const { return healthReport().state; }
