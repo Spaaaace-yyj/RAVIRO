@@ -4,9 +4,11 @@
 
 ## 不可违反的工程边界
 
-- 当前 P27-A：[真实 U03 复盘、开发/验证/启动](docs/reviews/P27A_20261226.md)。从冻结 `p26u-robust-vision@77f1432d099df9265ecf188269e92aa5d727525f` 派生独立 `p27a-fixed-lag`；P26-U 不重写、不合并 main。P27-A 只支持独立离线求解，无 ROS odom/TF/反馈，不加入已经融合的 EKF 位姿。图中每个像素与 IMU 区间只消费一次，重线性化不是重复融合。若窗口吸收轨迹则整段像素退役，不把 LM 阻尼保留为先验。P27 编译/实测/性能未验证不得宣称通过，禁止 .partial 作为完整结果；不能用图优化实验代替健康判据。DeepSeek 自建 `deepseek/p27-<topic>`，主审查方按证据接纳。
+- 当前 P27-B：[真实 P27A 复盘、独立视觉前端及验证](docs/reviews/P27B_20261227.md)，独立 `p27b-independent-frontend` 从 P27-A 冻结 `e3a99d8d27ec3533ff4ccda439d6943032b35ebd` 派生。新前端仅用于离线捕获，默认 shared，原 P26-U/图求解器/标定/LOST 不改。native 模式只用已验证原始像素与对应单点去畸变的 K/原光轴；真实同包与 A7Z 未复测前不声称精度/实时性已解决。失败消融记录不删除。
 
-- 冻结算法基线：`b677414ef8d332b47f55cd27ce57b0544bcf63d5`（`p23-rotation-bias-guard`）；交接基于该 commit 的独立文档分支 `handoff/p23-review-20261223`。在各自独立的候选分支工作（参阅 [分支索引](docs/BRANCHES.md)，当前候选 `p27a-fixed-lag`，后续 `deepseek/p27-<topic>`）；不得 force push、删除、改写 main / P23 / 他人分支或擅自合并。每个变更一个可审查 commit，保留可回滚参数。未经用户认可，不安装新依赖、不改变其他仓库、真实标定、飞控配置或用户文件。
+- 历史 P27-A：[真实 U03 复盘、开发/验证/启动](docs/reviews/P27A_20261226.md)。从冻结 `p26u-robust-vision@77f1432d099df9265ecf188269e92aa5d727525f` 派生独立 `p27a-fixed-lag`；P26-U 不重写、不合并 main。P27-A 只支持独立离线求解，无 ROS odom/TF/反馈，不加入已经融合的 EKF 位姿。图中每个像素与 IMU 区间只消费一次，重线性化不是重复融合。若窗口吸收轨迹则整段像素退役，不把 LM 阻尼保留为先验。P27 编译/实测/性能未验证不得宣称通过，禁止 .partial 作为完整结果；不能用图优化实验代替健康判据。DeepSeek 自建 `deepseek/p27-<topic>`，主审查方按证据接纳。
+
+- 冻结算法基线：`b677414ef8d332b47f55cd27ce57b0544bcf63d5`（`p23-rotation-bias-guard`）；交接基于该 commit 的独立文档分支 `handoff/p23-review-20261223`。在各自独立的候选分支工作（参阅 [分支索引](docs/BRANCHES.md)，当前候选 `p27b-independent-frontend`，后续 `deepseek/p27-<topic>`）；不得 force push、删除、改写 main / P23 / 他人分支或擅自合并。每个变更一个可审查 commit，保留可回滚参数。未经用户认可，不安装新依赖、不改变其他仓库、真实标定、飞控配置或用户文件。
 - 冻结 P26-U：[分析与默认决策](docs/reviews/P26U_20261226.md)，独立分支 `p26u-robust-vision`。从 P26-S 混合路标恢复，分离相机量测噪声、质量门控消融。用户确认 VINS-Fusion 新外参 yaw <1°；P26-T 真实数据退化，不默认采用 T-4。先笔记本同包、再 A7Z 共载；健康/标定/IMU/ToF 不变。
 - 历史 P26-T：[复核报告](docs/reviews/P26T_20261226.md)，独立 `p26t-openvins-feature-consistency`；先同包复核 MSCKF-only T-4、混合路标 T-3 及原生 OpenVINS stereo，对比相同输入、固定标定与 CPU/健康阈值。不得声称完整 FEJ、真实 yaw 已解决或直接合并。
 - 历史 P26-S：[候选与测试](docs/reviews/P26S_20261226.md)，基于已复核 P26P-DS `146cd78901bcde06ed79bf8b141ffaa67f3314db`，独立 `p26s-pipeline-joint-landmarks`；先同包回放及三个模块独立消融（联合路标默认关闭），不宣称真实 yaw/性能改善，不改 LOST 判据。历史 P26-P：[性能与下视公平预算](docs/reviews/P26P_20261225.md)，先 A7Z 实测及 yaw 归因，未验证原生并行提速前不承诺性能；历史 P26-R：[稳定性候选](docs/reviews/P26R_20261225.md)，P26-R 原始包复测前不得宣称修复成功；DeepSeek 后续遵照 [ToF 交接](docs/TOF_HANDOFF.md)，独立 `deepseek/p27-tof-<topic>` 分支。历史 P26：[三相机融合与性能候选](docs/reviews/P26_20261225.md)，基于 P25-R，保留旧分支，不回退到 P25-A 长期 gauge transport。不改变健康阈值、不冻结 yaw、不隐藏 LOST；先做三相机同包回放及 A7Z 性能复核，ToF、冲击整机验证后续独立进行。

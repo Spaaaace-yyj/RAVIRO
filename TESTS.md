@@ -1,5 +1,10 @@
 # 验证记录
 
+## P27-B：独立前端、输入审计及真实 P27-A 报告
+
+新 CTest `p27b_independent_feature_tracking`、`p27b_feature_input_audit`。完整结果（含失败的网格检测与保留的全局检测版本）、26s 同图 fixture、实际 P27-A 三目/双目评估、未测范围见 [P27-B 报告](docs/reviews/P27B_20261227.md)。可用 `p26_test --p27b-capture /tmp/p27b.txt tiles` 与 `--p27-capture /tmp/p27a.txt tiles` 比较，`python3 tools/compare_p27_features.py ... --require-same-input` 先审计一致性，再运行同一 `raviro_p27_replay`。x86 手工编译测试非 Humble/ARM64 实测；不评价采集 CPU 为单前端实时性。
+
+
 ## P27-A：独立图优化第一阶段
 `p27_fixed_lag_math_and_trajectory`：预积分、bias/重投影数值差分、相对 gauge、SPD/PSD、轨迹闭合、LM 降代价、像素及窗口有界，IMU gap/clip 拒绝。`p27_capture_replay_contract` CLI 三目/双目同源与损坏文件实验、P26-U 默认关闭采集回归见 [P27-A 报告](docs/reviews/P27A_20261226.md)。
 `p26_test --p27-capture /tmp/new_features.txt tiles` 可从现有低纹理图像渲染 fixture 提取 KLT+IMU，再用 `raviro_p27_replay` 对比；这是合成测试，非真实录包。禁止用 .partial 文件评价完整轨迹。当前 x86 core 测试可复现，ROS2/Humble 节点、实际 bag 和 A7Z 性能待用户复核。

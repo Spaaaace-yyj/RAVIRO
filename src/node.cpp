@@ -1,5 +1,6 @@
 #include "raviro.hpp"
 #include "p27_capture.hpp"
+#include "p27_frontend.hpp"
 #include "calibration.hpp"
 #include "cpu_affinity.hpp"
 #include "image_preprocess.hpp"
@@ -69,6 +70,9 @@ class Node : public rclcpp::Node {
   }
   Estimator filter;
   p27::Capture p27_capture;
+  std::string p27_frontend_mode="shared";
+  p27::TrackingFrontend p27_frontend;
+  std::array<p27::TrackingCamera,3> p27_native_cameras;
   std::ofstream ledger_file;
   std::vector<DiagnosticEvent> ledger_events;
   bool ledger_open = false;
@@ -189,7 +193,12 @@ class Node : public rclcpp::Node {
       auto d = startupParam(key + ".D", std::vector<double>{0.,0.,0.,0.});
       raw[i] = pinhole(width,height,k,d,i==3,key);
       image_calibration[i] = singleCalibration(raw[i],imuFromSensor(i),i==3);
+      if(i<3&&p27_frontend_mode=="independent_native")
+        p27_native_cameras[i]=p27::nativeCamera(raw[i],imuFromSensor(i));
     }
+    if(p27_frontend_mode=="independent_native")
+      for(int i=0;i<3;++i)if(enabled(i)&&!yaml_intrinsics[i])
+        throw std::invalid_argument("P27 native frontend requires YAML intrinsics/extrinsics for every enabled camera");
     if (cfg.stereo_enabled()) {
       if (yaml_intrinsics[0] != yaml_intrinsics[1])
         throw std::invalid_argument("left and right must use the same intrinsics source");
@@ -742,11 +751,39 @@ class Node : public rclcpp::Node {
       // A diagnostic failure must not reset or invalidate the estimator.
       filter.images(time, frames,debug_mask,&prepared);
       visual_ms = elapsed(began) * 1000;
-      if(p27_capture.active()) {
-        unsigned mask=0;
-        for(int i=0;i<3;++i)if(!frames[i].empty()&&cfg.camera_enabled[i])mask|=1u<<i;
-        if(mask&&!p27_capture.frame(time,mask,filter))
-          RCLCPP_WARN(get_logger(),"[P27] capture stopped (I/O or capacity failure)");
+      if(p27_capture.active()&&p27_capture.initialized()) {
+        try {
+          unsigned mask=0;
+          for(int i=0;i<3;++i)if(!frames[i].empty()&&cfg.camera_enabled[i])mask|=1u<<i;
+          bool ok=true;
+          if(mask&&p27_frontend_mode=="shared")ok=p27_capture.frame(time,mask,filter);
+          else if(mask) {
+            const bool native=p27_frontend_mode=="independent_native";
+            std::array<cv::Mat,3> capture_images;
+            std::array<p27::TrackingCamera,3> cameras;
+            std::array<Camera,3> ideal;
+            for(int i=0;i<3;++i)if(mask&(1u<<i)) {
+              // The ordered decoder already validated the message; take a
+              // temporary raw view backed by the still-live batch. Native
+              // pyramids own their pixels; they never hold a ROS buffer.
+              if(native) {
+                const auto& m=*batch.image[i];
+                capture_images[i]=cv::Mat(m.height,m.width,CV_8UC1,
+                    const_cast<uint8_t*>(m.data.data()),m.step);
+                cameras[i]=p27_native_cameras[i];
+              } else {
+                capture_images[i]=frames[i];cameras[i].ideal=filter.cam[i];
+              }
+              ideal[i]=cameras[i].ideal;
+            }
+            const auto pixels=p27_frontend.update(time,capture_images,cameras,native?nullptr:&prepared);
+            ok=p27_capture.frame(time,mask,ideal,pixels);
+          }
+          if(!ok)RCLCPP_WARN(get_logger(),"[P27] capture stopped (I/O or capacity failure)");
+        } catch(const std::exception& e) {
+          p27_capture.abort("frontend_failure");
+          RCLCPP_WARN(get_logger(),"[P27] independent capture stopped: %s",e.what());
+        }
       }
       if(debug_mask) {
         try { publishDebug(stamp,debug_mask); }
@@ -1391,12 +1428,18 @@ public:
     cfg.diagnostic_record_imu =
         startupParam("diagnostics.record_imu", true);
     const auto p27_path=startupParam("p27.capture_path",std::string(""));
-    cfg.p27_capture=!p27_path.empty();
-    if(cfg.p27_capture) {
+    p27_frontend_mode=startupParam("p27.frontend",std::string("shared"));
+    if(p27_frontend_mode!="shared"&&p27_frontend_mode!="independent_rectified"&&
+       p27_frontend_mode!="independent_native")
+      throw std::invalid_argument("p27.frontend must be shared, independent_rectified or independent_native");
+    if(p27_path.empty()&&p27_frontend_mode!="shared")
+      throw std::invalid_argument("P27 independent frontend needs a capture path (offline only)");
+    cfg.p27_capture=!p27_path.empty()&&p27_frontend_mode=="shared";
+    if(!p27_path.empty()) {
       if(cfg.tof_enabled)throw std::invalid_argument("P27-A capture requires enable.tof=false");
       if(p27_path==ledger_path)throw std::invalid_argument("P27 capture and ledger paths must differ");
       p27_capture.open(p27_path,cfg);
-      RCLCPP_WARN(get_logger(),"[P27] OFFLINE ONLY pixel/IMU capture: %s",p27_path.c_str());
+      RCLCPP_WARN(get_logger(),"[P27] OFFLINE ONLY %s pixel/IMU capture: %s",p27_frontend_mode.c_str(),p27_path.c_str());
     }
     filter = Estimator(cfg);
     if (cfg.diagnostic_ledger) {

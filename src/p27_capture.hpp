@@ -48,18 +48,23 @@ public:
     } else {s<<"U "<<t;vec(s,g);vec(s,a);s<<'\n';}
     return write(s.str());
   }
-  bool frame(double t,unsigned mask,const Estimator& filter) {
+  bool initialized() const {return initialized_;}
+  bool frame(double t,unsigned mask,const std::array<Camera,3>& cameras,
+             const std::vector<Estimator::RawPixel>& pixels) {
     if(!active())return false;
     if(!initialized_)return true;
-    if(filter.p27_pixels.size()>512){abort("pixel_limit");return false;}
+    if(pixels.size()>512){abort("pixel_limit");return false;}
     auto s=line();
     for(int c=0;c<3;++c) if(mask&(1u<<c)) {
-      const Camera& k=filter.cam[c];
+      const Camera& k=cameras[c];
       if(k.fx>0&&k.fy>0){s<<"C "<<c<<' '<<k.fx<<' '<<k.fy<<' '<<k.cx<<' '<<k.cy;rot(s,k.rot);vec(s,k.p);s<<'\n';}
     }
-    s<<"F "<<t<<' '<<mask<<' '<<filter.p27_pixels.size();
-    for(const auto& p:filter.p27_pixels)s<<' '<<p.id<<' '<<p.camera<<' '<<p.pixel.x<<' '<<p.pixel.y;
+    s<<"F "<<t<<' '<<mask<<' '<<pixels.size();
+    for(const auto& p:pixels)s<<' '<<p.id<<' '<<p.camera<<' '<<p.pixel.x<<' '<<p.pixel.y;
     s<<'\n';++frames_;return write(s.str());
+  }
+  bool frame(double t,unsigned mask,const Estimator& filter) {
+    return frame(t,mask,{filter.cam[0],filter.cam[1],filter.cam[2]},filter.p27_pixels);
   }
   void finish() {
     if(active()){file_<<"E "<<frames_<<'\n';file_.close();}

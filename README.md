@@ -1,6 +1,11 @@
 # RAVIRO
 
-## P27-A：固定滞后非线性后端（当前开发候选）
+## P27-B：独立视觉前端（当前实验候选）
+
+[P27-B 最新复盘/测试/启动](docs/reviews/P27B_20261227.md)；从 P27-A 冻结 SHA 派生独立分支。三目 graph 实测相对第二圈 yaw 优于双目，但累计仍不达标；P27-B 独立特征生命周期、全图质量补点、真实校准的 native/rectified 两种图像输入。仅采集/离线 CSV，默认 P26-U 在线估计及 P27-A shared capture 不变。先笔记本原始同包比较两种前端，不宣称实际精度已经解决。
+
+
+## P27-A：固定滞后非线性后端（历史候选）
 P26-U 真三目 U03 同包第二圈相对第一圈 XY 0.553m、3D 0.784m、Yaw 10.35°，仍未达到 VINS-Fusion 新外参 yaw <1°。保持 [P26-U 冻结分支](https://github.com/Spaaaace-yyj/RAVIRO/tree/p26u-robust-vision)，独立 `p27a-fixed-lag`（[分支索引](docs/BRANCHES.md)），新增默认关闭的像素/IMU 采集与独立 `raviro_p27_replay` 非线性滑窗。不是在线主估计器，不发布 odometry/TF、不修改 LOST/标定。先用同一个录包做双目/三目、窗口消融，详细启动指令、分支规则、数据格式与验收见 [P27-A 报告](docs/reviews/P27A_20261226.md)。
 
 ## P26-U：冻结实测基线（重复定位精度）
