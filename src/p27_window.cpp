@@ -14,6 +14,12 @@ bool finiteState(const State& x) {
     std::abs(x.rot.determinant()-1)<1e-6&&x.p.allFinite()&&x.v.allFinite()&&x.bg.allFinite()&&x.ba.allFinite();
 }
 }
+V restRotation(const State& a,const State& b,R* Ja,R* Jb) {
+  const R rel=a.rot.transpose()*b.rot;
+  const Eigen::AngleAxisd aa(rel);const V e=aa.axis()*aa.angle();
+  if(Ja||Jb){const R J=inverseRightJacobian(e);if(Ja)*Ja=-J*rel.transpose();if(Jb)*Jb=J;}
+  return e;
+}
 Window::Window(const Noise& n,const Options& o,const std::array<Camera,3>& c):noise_(n),opt_(o),cams_(c) {
   if(o.window<3||o.window>16||o.iterations<1||o.iterations>10||
      o.front_tracks<1||o.front_tracks>160||o.mono_tracks<0||o.mono_tracks>80||
@@ -23,7 +29,7 @@ Window::Window(const Noise& n,const Options& o,const std::array<Camera,3>& c):no
 }
 bool Window::initialize(double t,const State& x) {
   if(!frames_.empty()||!std::isfinite(t)||!finiteState(x))return false;
-  frames_.push_back({t,x});ref_={x};
+  frames_.push_back({t,x});rest_.push_back({});ref_={x};
   // Define the arbitrary local origin/yaw once. Other components are finite
   // startup uncertainties, not zero-velocity or zero-yaw constraints at later stops.
   Vec15 stddev;stddev<<.02,.02,.001,.001,.001,.001,.04,.04,.04,.004,.004,.004,.15,.15,.15;
@@ -41,52 +47,71 @@ int Window::index(double t) const {
   return -1;
 }
 std::vector<Window::Feature> Window::candidates() const {
-  std::vector<Feature> front,mono;
-  for(const auto& [id,obs]:obs_) {
+  // Rank cheap metadata BEFORE expensive triangulation and local point LM.
+  // With the legacy comparator this is identical to triangulate-all then
+  // stable-sort/cap: invalid tracks are skipped without consuming the quota.
+  using Entry=std::map<uint64_t,std::vector<Observation>>::value_type;
+  struct Ranked {const Entry* entry;double score;};
+  std::array<std::vector<Ranked>,2> ranked;
+  for(const auto& pair:obs_) {
+    const auto& obs=pair.second;
     if(obs.size()<2||obs.front().t==obs.back().t)continue;
-    R A=R::Zero();V b=V::Zero();
-    for(const auto& o:obs) {
-      const auto& x=frames_[index(o.t)].x;const auto& c=cams_[o.pixel.camera];
-      const V center=x.p+x.rot*c.p,ray=(x.rot*c.rot*c.ray(o.pixel.u,o.pixel.v)).normalized();
-      const R Q=R::Identity()-ray*ray.transpose();
-      A+=Q;b+=Q*center;
+    double score=double(obs.size());
+    if(opt_.temporal_tracks){
+      int epochs=1;for(size_t i=1;i<obs.size();++i)epochs+=obs[i].t!=obs[i-1].t;
+      const double span=obs.back().t-obs.front().t,age=frames_.back().t-obs.back().t;
+      // Temporal span improves separation of velocity/bias from short-lived
+      // pixel noise. Keep recent endpoints competitive; do not let two
+      // simultaneous cameras alone double the temporal support score.
+      score=span/.05+double(epochs)*.25+double(obs.size()-epochs)*.10-age/.10;
     }
-    Eigen::SelfAdjointEigenSolver<R> eig(A);
-    if(eig.info()!=Eigen::Success||eig.eigenvalues()[0]<.00005*eig.eigenvalues()[2])continue;
-    V point=A.ldlt().solve(b);
-    // Robust point-only refinement (not a separate observation). Reject
-    // invalid/weak triangulation rather than fabricating depth.
-    bool good=point.allFinite();std::vector<double> errors;
-    for(int k=0;k<4&&good;++k) {
-      A.setZero();b.setZero();errors.clear();
-      for(const auto& o:obs) {
-        const auto& x=frames_[index(o.t)].x;const int c=o.pixel.camera;
-        const double sig=c==2?noise_.mono_sigma:noise_.pixel_sigma;
-        Eigen::Vector2d u;Eigen::Matrix<double,2,3> J;
-        if(!project(x,cams_[c],point,u,nullptr,&J)){good=false;break;}
-        const Eigen::Vector2d r=(u-Eigen::Vector2d(o.pixel.u,o.pixel.v))/sig;J/=sig;
-        const double w=weight(r.norm());errors.push_back(r.norm());A+=w*J.transpose()*J;b+=w*J.transpose()*r;
-      }
-      if(!good)break;
-      Eigen::LDLT<R> ldlt(A);
-      if(ldlt.info()!=Eigen::Success||!ldlt.isPositive()){good=false;break;}
-      if(k!=3)point-=ldlt.solve(b);
-      if(!point.allFinite())good=false;
-    }
-    if(!good||errors.empty())continue;
-    std::sort(errors.begin(),errors.end());
-    if(errors[errors.size()/2]>6.||errors.back()>40.)continue;
-    Feature f{id,point,obs};
-    (obs.front().pixel.camera==2?mono:front).push_back(std::move(f));
+    ranked[obs.front().pixel.camera==2?1:0].push_back({&pair,score});
   }
-  auto cap=[](std::vector<Feature>& f,int n){
-    std::stable_sort(f.begin(),f.end(),[](const Feature& a,const Feature& b){
-      return a.obs.size()>b.obs.size();});
-    if(f.size()>size_t(n))f.resize(n);
-  };
-  cap(front,opt_.front_tracks);cap(mono,opt_.mono_tracks);
-  front.insert(front.end(),std::make_move_iterator(mono.begin()),std::make_move_iterator(mono.end()));
-  return front;
+  std::vector<Feature> result;
+  for(int group=0;group<2;++group){
+    auto& entries=ranked[group];
+    std::stable_sort(entries.begin(),entries.end(),[](const Ranked& a,const Ranked& b){return a.score>b.score;});
+    const int cap=group==0?opt_.front_tracks:opt_.mono_tracks;
+    int count=0;
+    for(const auto& e:entries){
+      if(count>=cap)break;
+      const auto& [id,obs]=*e.entry;
+      R A=R::Zero();V b=V::Zero();
+      for(const auto& o:obs) {
+        const auto& x=frames_[index(o.t)].x;const auto& c=cams_[o.pixel.camera];
+        const V center=x.p+x.rot*c.p,ray=(x.rot*c.rot*c.ray(o.pixel.u,o.pixel.v)).normalized();
+        const R Q=R::Identity()-ray*ray.transpose();
+        A+=Q;b+=Q*center;
+      }
+      Eigen::SelfAdjointEigenSolver<R> eig(A);
+      if(eig.info()!=Eigen::Success||eig.eigenvalues()[0]<.00005*eig.eigenvalues()[2])continue;
+      V point=A.ldlt().solve(b);
+      // Robust point-only refinement (not a separate observation). Reject
+      // invalid/weak triangulation rather than fabricating depth.
+      bool good=point.allFinite();std::vector<double> errors;
+      for(int k=0;k<4&&good;++k) {
+        A.setZero();b.setZero();errors.clear();
+        for(const auto& o:obs) {
+          const auto& x=frames_[index(o.t)].x;const int c=o.pixel.camera;
+          const double sig=c==2?noise_.mono_sigma:noise_.pixel_sigma;
+          Eigen::Vector2d u;Eigen::Matrix<double,2,3> J;
+          if(!project(x,cams_[c],point,u,nullptr,&J)){good=false;break;}
+          const Eigen::Vector2d r=(u-Eigen::Vector2d(o.pixel.u,o.pixel.v))/sig;J/=sig;
+          const double w=weight(r.norm());errors.push_back(r.norm());A+=w*J.transpose()*J;b+=w*J.transpose()*r;
+        }
+        if(!good)break;
+        Eigen::LDLT<R> ldlt(A);
+        if(ldlt.info()!=Eigen::Success||!ldlt.isPositive()){good=false;break;}
+        if(k!=3)point-=ldlt.solve(b);
+        if(!point.allFinite())good=false;
+      }
+      if(!good||errors.empty())continue;
+      std::sort(errors.begin(),errors.end());
+      if(errors[errors.size()/2]>6.||errors.back()>40.)continue;
+      result.push_back({id,point,obs});++count;
+    }
+  }
+  return result;
 }
 bool Window::linearize(const std::vector<Feature>& features,M& H,D& b,double& cost,
                        std::vector<PointBlock>* points,bool marginal) const {
@@ -110,6 +135,29 @@ bool Window::linearize(const std::vector<Feature>& features,M& H,D& b,double& co
     const Vec15 r=f.linearize(a,z,J);
     H.block(15*i,15*i,30,30)+=J.transpose()*J;b.segment(15*i,30)+=J.transpose()*r;
     cost+=.5*r.squaredNorm();
+  }
+  // Finite and robust physical motion priors only. No raw gyro or visual
+  // residual is added a second time. A relative rotation is yaw-gauge invariant.
+  for(size_t j=0;j<rest_.size();++j) {
+    if(rest_[j].zero_velocity&&(!marginal||j==0)) {
+      constexpr double sigma=.05;
+      const V r=frames_[j].x.v/sigma;const double w=weight(r.norm());
+      H.block<3,3>(15*j+6,15*j+6).diagonal().array()+=w/(sigma*sigma);
+      b.segment<3>(15*j+6)+=w*r/sigma;cost+=robustCost(r.norm());
+    }
+    if(rest_[j].rotation_from<0)continue;
+    const int i=index(rest_[j].rotation_from);
+    if(i<0||i>=int(j))return false;
+    if(marginal&&i!=0)continue;
+    constexpr double sigma=.002;
+    R A,B;const V r=restRotation(frames_[i].x,frames_[j].x,&A,&B)/sigma;
+    A/=sigma;B/=sigma;const double w=weight(r.norm());
+    H.block<3,3>(15*i,15*i)+=w*A.transpose()*A;
+    H.block<3,3>(15*j,15*j)+=w*B.transpose()*B;
+    H.block<3,3>(15*i,15*j)+=w*A.transpose()*B;
+    H.block<3,3>(15*j,15*i)+=w*B.transpose()*A;
+    b.segment<3>(15*i)+=w*A.transpose()*r;b.segment<3>(15*j)+=w*B.transpose()*r;
+    cost+=robustCost(r.norm());
   }
   if(points)points->clear();
   for(const auto& f:features) {
@@ -168,13 +216,20 @@ bool Window::marginalize(const std::vector<Feature>& features,Report& report) {
     v.erase(std::remove_if(v.begin(),v.end(),[&](const Observation& o){return o.t==old;}),v.end());
     if(v.empty())it=obs_.erase(it);else ++it;
   }
+  // A relative rest edge touching the discarded frame is already in the
+  // prior. Do not reapply it on subsequent optimizations/marginalizations.
+  for(auto& r:rest_)if(r.rotation_from==old)r.rotation_from=-1.;
+  rest_.pop_front();
   frames_.pop_front();imu_.pop_front();imu_samples_.pop_front();ref_.clear();
   for(const auto& f:frames_)ref_.push_back(f.x);
   ++report.marginalized;return true;
 }
-bool Window::add(double t,const std::vector<Step>& samples,const std::vector<Pixel>& pixels,Report& report) {
+bool Window::add(double t,const std::vector<Step>& samples,const std::vector<Pixel>& pixels,Report& report,const RestConstraint& rest) {
   using Clock=std::chrono::steady_clock;const auto begin=Clock::now();report={};
   if(frames_.empty()||pixels.size()>512||!(t>frames_.back().t)||t-frames_.back().t>.5)return false;
+  if(!std::isfinite(rest.rotation_from)||(rest.rotation_from>=0&&
+     (!rest.zero_velocity||index(rest.rotation_from)<0||t-rest.rotation_from<.15||
+      t-rest.rotation_from>.4)))return false;
   std::set<std::pair<uint64_t,int>> keys;
   for(const auto& p:pixels)if(p.camera<0||p.camera>2||p.id==0||
      !std::isfinite(p.u)||!std::isfinite(p.v)||!keys.insert({p.id,p.camera}).second||
@@ -182,7 +237,8 @@ bool Window::add(double t,const std::vector<Step>& samples,const std::vector<Pix
   const State from=frames_.back().x;Preintegrated im;
   if(!im.integrate(samples,from.bg,from.ba,noise_)||
      std::abs(im.dt-(t-frames_.back().t))>1e-6)return false;
-  frames_.push_back({t,im.predict(from)});imu_.push_back(im);imu_samples_.push_back(samples);
+  frames_.push_back({t,im.predict(from)});rest_.push_back(rest);
+  report.zupt=rest.zero_velocity;report.still_rotation=rest.rotation_from>=0;imu_.push_back(im);imu_samples_.push_back(samples);
   for(const auto& p:pixels)obs_[p.id].push_back({t,p});
   auto f=candidates();M H;D b;double cost;std::vector<PointBlock> point;
   if(!linearize(f,H,b,cost,&point))return false;

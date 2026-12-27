@@ -1,5 +1,9 @@
 # 验证记录
 
+## P27-C：静止联合判定、数学和同 Native 输入消融
+
+新 `p27c_stationary_observability` 检查坏几何/缺失相机/运动/冲击/IMU 缺口、相对旋转 Jacobian/gauge、边缘化 PSD 与 bias fixture；扩展 CLI 参数及前后帧一致性。实际 Native 三目同输入静止约束几乎无改善，详见 [P27-C 结果](docs/reviews/P27C_20261227.md)。不把手持静止时间窗当真实真值，不代表 ROS2/ARM 共载或抗震验证。
+
 ## P27-B：独立前端、输入审计及真实 P27-A 报告
 
 新 CTest `p27b_independent_feature_tracking`、`p27b_feature_input_audit`。完整结果（含失败的网格检测与保留的全局检测版本）、26s 同图 fixture、实际 P27-A 三目/双目评估、未测范围见 [P27-B 报告](docs/reviews/P27B_20261227.md)。可用 `p26_test --p27b-capture /tmp/p27b.txt tiles` 与 `--p27-capture /tmp/p27a.txt tiles` 比较，`python3 tools/compare_p27_features.py ... --require-same-input` 先审计一致性，再运行同一 `raviro_p27_replay`。x86 手工编译测试非 Humble/ARM64 实测；不评价采集 CPU 为单前端实时性。

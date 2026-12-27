@@ -28,10 +28,14 @@ struct Preintegrated {
 struct Frame { double t; State x; };
 struct Pixel { uint64_t id; int camera; double u,v; };
 struct Observation { double t; Pixel pixel; };
-struct Options { int window=10, iterations=5, front_tracks=70, mono_tracks=35; };
+struct Options { int window=10, iterations=5, front_tracks=70, mono_tracks=35; bool temporal_tracks=false; };
+// Conditional motion prior, not a global yaw/position measurement.
+struct RestConstraint { bool zero_velocity=false; double rotation_from=-1.; };
+V restRotation(const State&,const State&,R* =nullptr,R* =nullptr);
 struct Report {
   int tracks=0, mono_tracks=0, stereo_tracks=0, current_tracks=0, steps=0;
   int marginalized=0, consumed=0, repropagated=0;
+  bool zupt=false, still_rotation=false;
   double cost_before=0, cost_after=0, solve_ms=0;
   bool accepted=false;
 };
@@ -45,7 +49,7 @@ public:
   Window(const Noise&,const Options&,const std::array<Camera,3>&);
   bool initialize(double,const State&);
   // Each interval is contiguous, non-overlapping, raw IMU only.
-  bool add(double,const std::vector<Step>&,const std::vector<Pixel>&,Report&);
+  bool add(double,const std::vector<Step>&,const std::vector<Pixel>&,Report&,const RestConstraint& ={});
   const std::deque<Frame>& frames() const {return frames_;}
   size_t observationCount() const;
   const M& priorH() const {return Hprior_;}
@@ -56,6 +60,7 @@ private:
   std::array<Camera,3> cams_;
   std::deque<Frame> frames_;
   std::deque<Preintegrated> imu_;
+  std::deque<RestConstraint> rest_;
   std::deque<std::vector<Step>> imu_samples_;
   std::map<uint64_t,std::vector<Observation>> obs_;
   M Hprior_;

@@ -54,6 +54,26 @@ def main():
                          mono_tracks=stat(col("mono_tracks")), max_gap_ms=float(np.diff(tt).max()*1000),
                          weak=sum(x["mode"]=="WEAK" for x in r),
                          consumed=int(col("consumed").sum()), repropagated=int(col("repropagated").sum()))
+        windows = out[path]["windows"]
+        # Retain the historical first-return origin, and also report cumulative
+        # displacement from the initial stop so a good second loop cannot hide
+        # a large earlier error.
+        p0 = np.asarray(windows[0]["xyz_m"])
+        y0 = windows[0]["relative_yaw_deg"]
+        cumulative = []
+        for z in windows:
+            d = np.asarray(z["xyz_m"])-p0
+            cumulative.append(dict(window_s=z["window_s"], xy_m=float(np.linalg.norm(d[:2])),
+                abs_z_m=float(abs(d[2])), closure_3d_m=float(np.linalg.norm(d)),
+                relative_yaw_deg=float(wrap(z["relative_yaw_deg"]-y0))))
+        out[path]["from_initial_stop"] = cumulative
+        for k in ("zupt", "still_rotation"):
+            if k in r[0]:
+                counts = col(k)
+                if not np.all((counts == 0) | (counts == 1)):
+                    raise ValueError("invalid stationary factor flag")
+                out[path][k] = int(counts.sum())
+                out[path][k+"_by_stop"] = [int(counts[(tt>=lo)&(tt<=hi)].sum()) for lo,hi in WINS]
     print(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False))
 
 
