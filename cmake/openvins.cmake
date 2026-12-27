@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The OpenVINS mathematical core is compiled directly from pinned upstream files.
+find_package(Ceres REQUIRED)
+find_package(Boost REQUIRED COMPONENTS filesystem system date_time)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc video calib3d features2d imgcodecs highgui)
+set(OV "${CMAKE_CURRENT_SOURCE_DIR}/third_party/open_vins")
+set(OV_CORE "${OV}/ov_core/src")
+set(OV_INIT "${OV}/ov_init/src")
+set(OV_MSCKF "${OV}/ov_msckf/src")
+file(GLOB_RECURSE ov_sources CONFIGURE_DEPENDS
+     "${OV_CORE}/*.cpp" "${OV_INIT}/*.cpp" "${OV_MSCKF}/*.cpp")
+add_library(raviro_openvins_core STATIC ${ov_sources})
+target_include_directories(raviro_openvins_core PUBLIC "${OV_CORE}" "${OV_INIT}" "${OV_MSCKF}" ${OpenCV_INCLUDE_DIRS})
+target_compile_definitions(raviro_openvins_core PUBLIC ROS_AVAILABLE=0 ENABLE_ARUCO_TAGS=0 EIGEN_DONT_PARALLELIZE)
+target_link_libraries(raviro_openvins_core PUBLIC Eigen3::Eigen Ceres::ceres Boost::filesystem Boost::system Boost::date_time ${OpenCV_LIBS} Threads::Threads)
+if(BUILD_TESTING)
+  add_executable(p28_openvins_test tests/p28_openvins.cpp)
+  target_link_libraries(p28_openvins_test PRIVATE raviro_openvins_core)
+  add_test(NAME p28_native_openvins_mixed_camera COMMAND p28_openvins_test "${CMAKE_CURRENT_SOURCE_DIR}/config/p28_openvins")
+endif()

@@ -1,5 +1,14 @@
 # 验证记录
 
+## P28 验收
+
+`python3 tests/p28_config.py` 与 `p28_async_camera_queue` 已通过。
+`p28_native_openvins_mixed_camera` 需要 Ceres/Boost/OpenCV 的完整构建；
+ROS Humble 与真实原始图像/IMU 输入暂不可用，未执行，不宣称通过。
+同包 A/B 测试命令、同窗 yaw/位置对齐和诊断要求见
+[P28 复核](docs/reviews/P28_20261227.md)。
+
+
 ## P27-C：静止联合判定、数学和同 Native 输入消融
 
 新 `p27c_stationary_observability` 检查坏几何/缺失相机/运动/冲击/IMU 缺口、相对旋转 Jacobian/gauge、边缘化 PSD 与 bias fixture；扩展 CLI 参数及前后帧一致性。实际 Native 三目同输入静止约束几乎无改善，详见 [P27-C 结果](docs/reviews/P27C_20261227.md)。不把手持静止时间窗当真实真值，不代表 ROS2/ARM 共载或抗震验证。

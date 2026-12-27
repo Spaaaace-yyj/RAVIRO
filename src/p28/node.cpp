@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RAVIRO ROS 2 transport for the unmodified, vendored OpenVINS estimator.
+// See third_party/open_vins/LICENSE for the upstream implementation.
+#include "camera_queue.h"
+#include "core/VioManager.h"
+#include "core/VioManagerOptions.h"
+#include "feat/Feature.h"
+#include "feat/FeatureDatabase.h"
+#include "state/Propagator.h"
+#include "state/State.h"
+#include "state/StateHelper.h"
+#include "track/TrackBase.h"
+#include "utils/print.h"
+#include "utils/sensor_data.h"
+#include <cv_bridge/cv_bridge.h>
+#include <message_filters/subscriber.h>
+#include <message_filters/sync_policies/approximate_time.h>
+#include <message_filters/synchronizer.h>
+#include <nav_msgs/msg/odometry.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <functional>
+#include <mutex>
+#include <chrono>
+#include <condition_variable>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <thread>
+
+namespace raviro::p28 {
+using Image=sensor_msgs::msg::Image;
+using Imu=sensor_msgs::msg::Imu;
+using Odom=nav_msgs::msg::Odometry;
+using Policy=message_filters::sync_policies::ApproximateTime<Image,Image>;
+using Queue=CameraQueue<ov_core::CameraData>;
+using Clock=std::chrono::steady_clock;
+double seconds(const builtin_interfaces::msg::Time& t) { return t.sec+t.nanosec*1e-9; }
+builtin_interfaces::msg::Time timestamp(double t) {
+  return rclcpp::Time(static_cast<int64_t>(std::llround(t*1e9)),RCL_ROS_TIME);
+}
+
+// Read-only diagnostics; no alternate EKF, no injection into state.
+class ObservableVio : public ov_msckf::VioManager {
+ public:
+  explicit ObservableVio(ov_msckf::VioManagerOptions& o):VioManager(o){}
+  std::array<size_t,3> tracks_at(double t) {
+    std::array<size_t,3> counts{};
+    for (const auto& f:trackFEATS->get_feature_database()->features_containing(t)) {
+      for(const auto& c:f->timestamps)
+        if(c.first<counts.size() && std::find(c.second.begin(),c.second.end(),t)!=c.second.end())
+          ++counts[c.first];
+    }
+    return counts;
+  }
+};
+
+class Node final:public rclcpp::Node {
+ public:
+  Node():rclcpp::Node("raviro_openvins") {
+    const auto path=declare_parameter<std::string>("config_path","");
+    if(path.empty())throw std::runtime_error("config_path must point to a P28 estimator_config.yaml");
+    const auto parser=std::make_shared<ov_core::YamlParser>(path);
+    std::string verbosity="INFO";
+    parser->parse_config("verbosity",verbosity);
+    ov_core::Printer::setPrintLevel(verbosity);
+    options_.print_and_load(parser);
+    ncam_=options_.state_options.num_cameras;
+    if((ncam_!=2 && ncam_!=3)||!options_.use_stereo||!options_.use_klt||
+       options_.state_options.do_calib_camera_timeoffset||options_.use_aruco||
+       !std::isfinite(options_.track_frequency)||options_.track_frequency<=0.)
+      throw std::runtime_error("P28 requires 2 or 3 cameras, stereo KLT, fixed time offset, no ArUco");
+    // Serialize all calls into VioManager including its native initialization.
+    // Its own OpenCV KLT parallelism is preserved.
+    options_.use_multi_threading_subs=false;
+    options_.use_multi_threading_pubs=false;
+    common_=options_.calib_camimu_dt;
+    const auto reorder=declare_parameter<double>("reorder_ms",ncam_==3?25.:0.);
+    const auto max_queue=declare_parameter<int>("camera_queue_limit",64);
+    if (max_queue<1 || max_queue>512)throw std::runtime_error("invalid camera_queue_limit");
+    queue_=std::make_unique<Queue>(reorder*1e-3,static_cast<size_t>(max_queue));
+    const auto skew=declare_parameter<double>("stereo_max_skew_ms",3.);
+    if(!std::isfinite(skew)||skew<=0.)throw std::runtime_error("invalid stereo_max_skew_ms");
+    debug_=declare_parameter<bool>("debug_images",false);
+    fast_hz_=declare_parameter<double>("fast_hz",120.);
+    if(!std::isfinite(fast_hz_)||fast_hz_<0.)throw std::runtime_error("invalid fast_hz");
+    imu_limit_=declare_parameter<int>("imu_queue_limit",2048);
+    if(imu_limit_<20)throw std::runtime_error("invalid IMU queue limit");
+    std::string imu_topic;
+    parser->parse_external("relative_config_imu","imu0","rostopic",imu_topic);
+    for(int i=0;i<ncam_;++i) {
+      const auto cam="cam"+std::to_string(i);
+      parser->parse_external("relative_config_imucam",cam,"rostopic",topics_[i]);
+      parser->parse_external("relative_config_imucam",cam,"timeshift_cam_imu",offset_[i]);
+      std::vector<int> resolution{0,0};
+      parser->parse_external("relative_config_imucam",cam,"resolution",resolution);
+      if(resolution.size()!=2||resolution[0]<=0||resolution[1]<=0||topics_[i].empty()||!std::isfinite(offset_[i]))
+        throw std::runtime_error("invalid camera calibration: "+cam);
+      dimensions_[i]={resolution[0],resolution[1]};
+    }
+    if(!parser->successful()||imu_topic.empty()||!std::isfinite(common_)||
+       std::abs(offset_[0]-common_)>1e-8||std::abs(offset_[1]-common_)>1e-4)
+      throw std::runtime_error("invalid OpenVINS config/shared stereo clock");
+    app_=std::make_unique<ObservableVio>(options_);
+    odom_=create_publisher<Odom>("/raviro/odometry",10);
+    fast_=create_publisher<Odom>("/raviro/imu_propagate",10);
+    diagnostics_=create_publisher<std_msgs::msg::String>("/raviro/p28_diagnostics",10);
+    tracks_=create_publisher<Image>("/raviro/debug/openvins_tracks",rclcpp::SensorDataQoS());
+    imu_sub_=create_subscription<Imu>(imu_topic,rclcpp::SensorDataQoS(),
+      [this](Imu::ConstSharedPtr m){receive_imu(m);});
+    // Same ROS2 ApproximateTime policy/queue as upstream native stereo; a
+    // physical skew bound prevents accidental pairing with adjacent frames.
+    left_=std::make_unique<message_filters::Subscriber<Image>>(this,topics_[0],rmw_qos_profile_sensor_data);
+    right_=std::make_unique<message_filters::Subscriber<Image>>(this,topics_[1],rmw_qos_profile_sensor_data);
+    sync_=std::make_unique<message_filters::Synchronizer<Policy>>(Policy(10),*left_,*right_);
+    sync_->setMaxIntervalDuration(rclcpp::Duration::from_seconds(skew*1e-3));
+    sync_->registerCallback(std::bind(&Node::receive_stereo,this,std::placeholders::_1,std::placeholders::_2));
+    if(ncam_==3)
+      down_=create_subscription<Image>(topics_[2],rclcpp::SensorDataQoS(),
+        [this](Image::ConstSharedPtr m){receive_camera(2,m,nullptr);});
+    RCLCPP_INFO(get_logger(),"P28 OpenVINS %s; common shift %.9f, down shift %.9f, reorder %.1f ms; IMU pose, NOT flight validated",
+      ncam_==2?"stereo":"stereo+down", common_,offset_[2],reorder);
+    worker_=std::thread(&Node::work,this);
+  }
+  ~Node() override {
+    {std::lock_guard<std::mutex> l(mtx_); stop_=true;}
+    cv_.notify_all();
+    if(worker_.joinable())worker_.join();
+  }
+ private:
+  void receive_imu(const Imu::ConstSharedPtr& m) {
+    ov_core::ImuData d;
+    d.timestamp=seconds(m->header.stamp);
+    d.wm<<m->angular_velocity.x,m->angular_velocity.y,m->angular_velocity.z;
+    d.am<<m->linear_acceleration.x,m->linear_acceleration.y,m->linear_acceleration.z;
+    {
+      std::lock_guard<std::mutex> l(mtx_);
+      if(stop_||failed_)return;
+      if(!d.wm.allFinite()||!d.am.allFinite()||!std::isfinite(d.timestamp)||d.timestamp<=last_imu_input_) {
+        ++imu_reject_; return;
+      }
+      if(imus_.size()>=static_cast<size_t>(imu_limit_)) {
+        failed_=true;
+        RCLCPP_ERROR(get_logger(),"P28 IMU queue overflow: stopping estimator, never skip IMU samples silently");
+      }else{last_imu_input_=d.timestamp; imus_.push_back(d);}
+    }
+    cv_.notify_one();
+  }
+  void receive_stereo(const Image::ConstSharedPtr& a,const Image::ConstSharedPtr& b) {receive_camera(0,a,b);}
+  void receive_camera(int group,const Image::ConstSharedPtr& a,const Image::ConstSharedPtr& b) {
+    const double raw=seconds(a->header.stamp);
+    if(raw<last_camera_input_[group]+1./options_.track_frequency) {++rate_drop_[group];return;}
+    last_camera_input_[group]=raw; // upstream throttles on native header before decoding
+    ov_core::CameraData d;
+    d.timestamp=group==0?raw:Queue::retime(raw,offset_[2],common_);
+    try {
+      for(int i=0;i<(b?2:1);++i) {
+        const auto& msg=i==0?a:b;
+        int id=group+i;
+        const auto view=cv_bridge::toCvShare(msg,"mono8");
+        if(view->image.cols!=dimensions_[id][0]||view->image.rows!=dimensions_[id][1])
+          throw std::runtime_error("image dimensions differ from fixed calibration");
+        d.sensor_ids.push_back(id);
+        d.images.push_back(view->image.clone());
+        d.masks.push_back(options_.use_mask?options_.masks.at(id):cv::Mat::zeros(view->image.size(),CV_8UC1));
+      }
+    }catch(const std::exception& e){
+      ++bad_image_[group]; RCLCPP_WARN(get_logger(),"P28 camera %d: %s",group,e.what());return;
+    }
+    {
+      std::lock_guard<std::mutex> l(mtx_);
+      if(stop_||failed_)return;
+      queue_->push(d.timestamp,group,std::move(d));
+    }
+    cv_.notify_one();
+  }
+  // Single estimator owner. IMU samples are fed before matching camera events
+  // and only a camera whose time is bracketed by received IMU is ever dequeued.
+  void work() {
+    try {
+      while(true) {
+        ov_core::ImuData imu;
+        bool have_imu=false;
+        std::optional<Queue::Entry> cam;
+        {
+          std::unique_lock<std::mutex> l(mtx_);
+          cv_.wait(l,[&]{return stop_||failed_||!imus_.empty()||queue_->ready(last_imu_-common_);});
+          if(stop_||failed_)break;
+          // Process already-ready image before consuming further IMU.
+          cam=queue_->pop(last_imu_-common_);
+          if(!cam&&!imus_.empty()) {imu=imus_.front();imus_.pop_front();have_imu=true;}
+        }
+        if(cam) {
+          if(cam->stamp+common_<first_imu_) {++unbracketed_;continue;}
+          const auto begin=Clock::now();
+          app_->feed_measurement_camera(cam->value);
+          ++processed_[cam->group];
+          auto c=app_->tracks_at(cam->stamp);
+          for(int id:cam->value.sensor_ids) track_counts_[id]=c[id];
+          const auto s=app_->get_state();
+          if(app_->initialized() && s->_timestamp>last_backend_) publish_backend();
+          if(debug_&&tracks_->get_subscription_count()) {
+            auto img=app_->get_historical_viz_image();
+            if(!img.empty()){
+              std_msgs::msg::Header header; header.stamp=timestamp(cam->stamp+common_);
+              header.frame_id="openvins_tracks";
+              tracks_->publish(*cv_bridge::CvImage(header,"bgr8",img).toImageMsg());
+            }
+          }
+          const double ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+          last_camera_ms_=ms; max_camera_ms_=std::max(ms,max_camera_ms_);
+        }else if(have_imu) {
+          if(!std::isfinite(last_imu_))first_imu_=imu.timestamp;
+          last_imu_=imu.timestamp;
+          app_->feed_measurement_imu(imu);
+          if(fast_hz_>0.&&imu.timestamp>=last_fast_+1./fast_hz_) publish_fast(imu.timestamp);
+        }
+        if(last_imu_-last_diag_>=1.)publish_diagnostics();
+      }
+    }catch(const std::exception& e){
+      {std::lock_guard<std::mutex> l(mtx_);failed_=true;}
+      RCLCPP_ERROR(get_logger(),"P28 estimator stopped: %s",e.what());
+    }
+    if(failed_) {
+      std_msgs::msg::String m;m.data="FAILED: estimator stopped, inspect log; no further odometry";diagnostics_->publish(m);
+    }
+  }
+  static void pose(Odom& m,const Eigen::Vector4d& q,const Eigen::Vector3d& p,double t) {
+    m.header.stamp=timestamp(t); m.header.frame_id="odom"; m.child_frame_id="imu";
+    // Same JPL G->I to ROS Hamilton I->G convention as upstream ROS2Visualizer.
+    m.pose.pose.orientation.x=q.x(); m.pose.pose.orientation.y=q.y();
+    m.pose.pose.orientation.z=q.z(); m.pose.pose.orientation.w=q.w();
+    m.pose.pose.position.x=p.x();m.pose.pose.position.y=p.y();m.pose.pose.position.z=p.z();
+  }
+  void publish_backend() {
+    const auto s=app_->get_state();
+    const auto q=s->_imu->quat(); const auto p=s->_imu->pos();
+    const Eigen::Vector3d v=s->_imu->Rot()*s->_imu->vel();
+    auto cov=ov_msckf::StateHelper::get_marginal_covariance(s,{s->_imu->pose()->p(),s->_imu->pose()->q()});
+    auto vcov=ov_msckf::StateHelper::get_marginal_covariance(s,{s->_imu->v()});
+    if(!q.allFinite()||!p.allFinite()||!v.allFinite()||!cov.allFinite()||!vcov.allFinite())
+      throw std::runtime_error("nonfinite backend state, suppress odometry");
+    Odom m; pose(m,q,p,s->_timestamp+common_);
+    m.twist.twist.linear.x=v.x();m.twist.twist.linear.y=v.y();m.twist.twist.linear.z=v.z();
+    Eigen::Matrix3d cv=s->_imu->Rot()*vcov*s->_imu->Rot().transpose();
+    for(int r=0;r<6;++r)for(int c=0;c<6;++c)m.pose.covariance[6*r+c]=cov(r,c);
+    for(int r=0;r<3;++r)for(int c=0;c<3;++c)m.twist.covariance[6*r+c]=cv(r,c);
+    for(int i=3;i<6;++i)m.twist.covariance[6*i+i]=1e6; // angular rate not a backend state
+    last_backend_=s->_timestamp;odom_->publish(m);
+  }
+  void publish_fast(double t) {
+    // Upstream fast propagation and native one-second post-init guard.
+    if(!app_->initialized()||t-app_->initialized_time()<1.||t<=last_fast_)return;
+    Eigen::Matrix<double,13,1> x;
+    Eigen::Matrix<double,12,12> c;
+    if(!app_->get_propagator()->fast_state_propagate(app_->get_state(),t,x,c))return;
+    if(!x.allFinite()||!c.allFinite())throw std::runtime_error("nonfinite propagated state");
+    Odom m; pose(m,x.segment<4>(0),x.segment<3>(4),t);
+    m.twist.twist.linear.x=x(7);m.twist.twist.linear.y=x(8);m.twist.twist.linear.z=x(9);
+    m.twist.twist.angular.x=x(10);m.twist.twist.angular.y=x(11);m.twist.twist.angular.z=x(12);
+    constexpr int map[6]={3,4,5,0,1,2};
+    for(int i=0;i<6;++i)for(int j=0;j<6;++j){
+      m.pose.covariance[6*i+j]=c(map[i],map[j]);m.twist.covariance[6*i+j]=c(i+6,j+6);
+    }
+    last_fast_=t;fast_->publish(m);
+  }
+  void publish_diagnostics() {
+    last_diag_=last_imu_;
+    std::ostringstream s;
+    s<<std::fixed<<std::setprecision(3)<<"initialized="<<app_->initialized()
+      <<" stereo_processed="<<processed_[0]<<" down_processed="<<processed_[2]
+      <<" tracks_remaining="<<track_counts_[0]<<","<<track_counts_[1]<<","<<track_counts_[2]
+      <<" native_msckf_points="<<app_->get_good_features_MSCKF().size()
+      <<" slam_points="<<app_->get_features_SLAM().size()
+      <<" cam_ms="<<last_camera_ms_<<" cam_max_ms="<<max_camera_ms_
+      <<" unbracketed="<<unbracketed_;
+    {
+      std::lock_guard<std::mutex> l(mtx_);
+      s<<" cam_queue="<<queue_->size()<<" imu_queue="<<imus_.size()
+        <<" late="<<queue_->late<<" overflow="<<queue_->overflow<<" imu_reject="<<imu_reject_;
+    }
+    s<<" dropped_rate="<<rate_drop_[0].load()<<","<<rate_drop_[2].load()<<" bad_image="<<bad_image_[0].load()<<","<<bad_image_[2].load();
+    std_msgs::msg::String m;m.data=s.str();diagnostics_->publish(m);
+    RCLCPP_INFO(get_logger(),"%s",m.data.c_str());
+  }
+  ov_msckf::VioManagerOptions options_;
+  std::unique_ptr<ObservableVio> app_;
+  std::unique_ptr<Queue> queue_;
+  int ncam_=0,imu_limit_=2048;
+  double common_=0.,fast_hz_=120.;
+  bool debug_=false,stop_=false;
+  std::atomic<bool> failed_{false};
+  std::array<std::string,3> topics_;
+  std::array<double,3> offset_{};
+  std::array<std::array<int,2>,3> dimensions_{};
+  const double neg_inf_=-std::numeric_limits<double>::infinity();
+  std::array<double,3> last_camera_input_{neg_inf_,neg_inf_,neg_inf_};
+  double last_imu_input_=neg_inf_,last_imu_=neg_inf_,first_imu_=neg_inf_,
+    last_diag_=neg_inf_,last_backend_=neg_inf_,last_fast_=neg_inf_;
+  std::array<std::atomic<size_t>,3> rate_drop_{},bad_image_{};
+  std::array<size_t,3> processed_{},track_counts_{};
+  size_t imu_reject_=0,unbracketed_=0;
+  double last_camera_ms_=0.,max_camera_ms_=0.;
+  std::mutex mtx_;std::condition_variable cv_;std::deque<ov_core::ImuData> imus_;std::thread worker_;
+  rclcpp::Subscription<Imu>::SharedPtr imu_sub_;
+  rclcpp::Subscription<Image>::SharedPtr down_;
+  std::unique_ptr<message_filters::Subscriber<Image>> left_,right_;
+  std::unique_ptr<message_filters::Synchronizer<Policy>> sync_;
+  rclcpp::Publisher<Odom>::SharedPtr odom_,fast_;
+  rclcpp::Publisher<Image>::SharedPtr tracks_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_;
+};
+} // namespace raviro::p28
+int main(int argc,char** argv) {
+  rclcpp::init(argc,argv);
+  int result=0;
+  try {
+    auto node=std::make_shared<raviro::p28::Node>();
+    rclcpp::spin(node);
+  }catch(const std::exception& e) {
+    std::fprintf(stderr,"P28 startup failed: %s\n",e.what());result=1;
+  }
+  rclcpp::shutdown();return result;
+}

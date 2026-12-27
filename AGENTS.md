@@ -1,5 +1,14 @@
 # RAVIRO 协作开发规则（所有 AI/开发者）
 
+## P28 当前开发规则
+
+独立分支 `p28-openvins` 基于 P27-C；保留 P26/P27，不改 main。用户明确 GPLv3，
+固定原生 OpenVINS 源码与原作者许可、hash manifest。P28 ONLY stereo / stereo+down 共用原生核心，
+不得未经实测替换旧估计器、发送飞控指令或引入 ToF/tag/map、伪造健康。后续修改数学核心需先作原版对照，
+记录 patch 与验证。ROS 构建、A7Z 与原始包未验证，不能宣称已解决 yaw。
+[P28 设计与测试](docs/reviews/P28_20261227.md)。
+
+
 本仓库由杨昱杰负责实物测试、需求及最终仓库操作。ChatGPT 是当前 P27 主设计/技术复核方；DeepSeek 或其他开发者提出独立候选改进，后续由 ChatGPT 交叉审查是否采用。所有结论以可重复证据为准，不因模型名称而自动认可/否决。**先读 docs/DEVELOPMENT_HANDOFF.md、ALGORITHM.md、TESTS.md、README.md。**
 
 ## 不可违反的工程边界

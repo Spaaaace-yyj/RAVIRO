@@ -1,5 +1,14 @@
 # RAVIRO
 
+## P28 原生 OpenVINS 实验分支（当前新增）
+
+用户选择迁移原生 OpenVINS 核心，保持原有 RAVIRO 估计器和 P27 流程。P28 独立可选
+`raviro_openvins_node`：原版 stereo KLT + MSCKF/SLAM/FEJ，第二种配置加异步下视 mono，
+不使用 ToF 或全局 tag。上游 GPLv3+ 版权、许可及原始 SHA 保存在
+`third_party/open_vins`。详见 [P28 双目/三目构建、复测及风险说明](docs/reviews/P28_20261227.md)。
+**尚未完成 ROS/Ceres 构建和真实录包验证，不得用于飞控。**
+
+
 ## P27-C：静止可观性与固定预算求解（当前离线候选）
 
 [实测复盘及复现指令](docs/reviews/P27C_20261227.md)。在已重新编译的 Native 特征数据上消融软零速度/相对静止旋转、跨时间轨迹排序及窗口/偏置噪声。保持 P26-U 在线节点不变；默认只优化候选三角化的预算顺序，不改变有效集合。实验约束均须显式开启。未达到 VINS-Fusion 的精度，不用于飞控。

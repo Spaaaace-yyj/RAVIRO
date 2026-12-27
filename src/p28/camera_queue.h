@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <deque>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+namespace raviro::p28 {
+// Single-owner queue, timestamps in OpenVINS CAM0 clock. No requirement for
+// every camera stream to remain alive. Capacity overflow is visible to callers.
+template<class T> class CameraQueue {
+ public:
+  struct Entry { double stamp; int group; T value; };
+  CameraQueue(double reorder_sec, std::size_t limit)
+      : delay_(reorder_sec), limit_(limit) {
+    if (!std::isfinite(delay_) || delay_ < 0 || limit_ == 0)
+      throw std::invalid_argument("invalid camera queue limits");
+  }
+  static double retime(double raw, double offset, double common) {
+    return raw + (offset - common);
+  }
+  bool push(double stamp, int group, T value) {
+    if (!std::isfinite(stamp) || stamp < last_ ||
+        (stamp == last_ && group <= last_group_)) { ++late; return false; }
+    if (std::any_of(queue_.begin(), queue_.end(), [&](const auto &e) {
+        return e.stamp == stamp && e.group == group;
+    })) { ++late; return false; }
+    Entry entry{stamp, group, std::move(value)};
+    auto compare=[](const Entry &a, const Entry &b) {
+      return a.stamp < b.stamp || (a.stamp == b.stamp && a.group < b.group);
+    };
+    queue_.insert(std::upper_bound(queue_.begin(), queue_.end(), entry, compare),
+                  std::move(entry));
+    if (queue_.size() > limit_) { queue_.pop_front(); ++overflow; }
+    return true;
+  }
+  bool ready(double imu_cam_clock) const {
+    return !queue_.empty() && queue_.front().stamp < imu_cam_clock-delay_;
+  }
+  std::optional<Entry> pop(double imu_cam_clock) {
+    if (!ready(imu_cam_clock)) return std::nullopt;
+    Entry next=std::move(queue_.front()); queue_.pop_front();
+    last_=next.stamp; last_group_=next.group;
+    return next;
+  }
+  std::size_t size() const { return queue_.size(); }
+  std::size_t late=0, overflow=0;
+ private:
+  double delay_, last_=-std::numeric_limits<double>::infinity();
+  int last_group_=-1;
+  std::size_t limit_;
+  std::deque<Entry> queue_;
+};
+}  // namespace raviro::p28
