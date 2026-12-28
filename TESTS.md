@@ -1,5 +1,9 @@
 # 验证记录
 
+## P28-B 验证（2026-12-28）
+[实测复盘、A/B 与 ToF 验收](docs/reviews/P28B_20261228.md)。新增 p28b_tof_and_bias_models、p28b_tof_plane_calibration、p28b_native_tof_covariance，覆盖 axial/radial 4/8、鲁棒平面、坏帧、队列去重、JPL Jacobian/gauge、先验证据及多姿态标定。native 测试需完整 OpenVINS 构建；本地缺依赖，未运行。待实测外参/时间、精度、失效与 A7Z。
+
+
 ## P28-A 验证（2026-12-28）
 [P28-A 实测父版本基线、启动和验收](docs/reviews/P28A_20261228.md)。纯 C++ p28a_mixed_camera_policy（模拟 30Hz jitter：1500/3000→3000/3000）、p28_async_camera_queue、p28_config_and_vendor_contract 本地通过。新增 native mixed projection / outage 测试尚未运行（环境缺原生依赖）；不得把策略测试当真实精度、ROS 编译或 A7Z 性能。用固定旧包和两组新纹理/运动包交叉比较。
 

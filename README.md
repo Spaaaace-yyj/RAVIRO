@@ -1,5 +1,9 @@
 # RAVIRO
 
+## P28-B 启动零偏先验与 TOFSense-M（当前独立候选）
+P28-A 三目真实同包第二圈相对闭合 XY 0.243m、3D 0.527m、yaw 6.97°。冻结 P28-A，从其派生 p28b-bias-tof；新增可消融启动静止 gyro prior、ToF observe / 已核实外参后 fuse（默认都关闭），将未知局部平面高程增广到 native OpenVINS 状态。详见 [P28-B 复盘与启动](docs/reviews/P28B_20261228.md) 和 [ToF 标定](docs/TOF_CALIBRATION.md)。真实增益、原生构建与 A7Z 未验收，禁止用于飞控。
+
+
 ## P28-A 异步三目融合候选（当前）
 从冻结 `p28-openvins` 派生 `p28a-async-multicamera`。真实 P28 双目已接近原生 OpenVINS；三目活动 SLAM 近乎消失且下视丢帧较多。三目按实际各相机 clone epochs 晋升、前/下路标预算分离、下视相位限频和有界 70ms 排序，并增加分相机真实融合计数。双目默认行为不改。详见 [分析、测试与启动](docs/reviews/P28A_20261228.md)。本地纯策略、配置审计通过；原生 ROS 构建、原始包、真实收益及 A7Z 未验收，不用于飞控。
 

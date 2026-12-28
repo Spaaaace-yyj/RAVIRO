@@ -1,0 +1,30 @@
+raviro_openvins:
+  ros__parameters:
+    # No measurement enters the filter in observe mode. Default distance
+    # definition is a hypothesis until wall test on actual TOFSense-M.
+    tof.mode: observe
+    tof.topic: /tofsense_m/depth_image
+    tof.frame_id: tofsense_m_link
+    tof.distance_model: axial
+    tof.fov_x_deg: 45.0
+    tof.fov_y_deg: 45.0
+    tof.flip_u: false
+    tof.flip_v: false
+    tof.transpose: false
+    tof.min_range_m: 0.05
+    tof.max_range_m: 3.0
+    tof.range_scale: 1.0
+    tof.range_offset_m: 0.0
+    tof.timestamp_offset_sec: 0.0
+    tof.stamp_sigma_ms: 25.0
+    tof.match_ms: 18.0
+    tof.sigma_m: 0.045
+    tof.max_floor_tilt_deg: 12.0
+    tof.max_residual_m: 0.15
+    tof.max_update_hz: 10.0
+    tof.forget_sec: 0.8
+    # Fill actual row-major T_imu_tof, the optical-axis frame -> IMU FLU.
+    # tof.T_imu_tof: [16 measured numbers]
+    # Only set true and tof.mode=fuse after review; no guessed default.
+    tof.extrinsic_confirmed: false
+    tof.debug: true

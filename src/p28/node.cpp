@@ -3,6 +3,8 @@
 // See third_party/open_vins/LICENSE for the upstream implementation.
 #include "camera_queue.h"
 #include "rate_gate.h"
+#include "bias_update.h"
+#include "tof_fusion.h"
 #include "core/VioManager.h"
 #include "core/VioManagerOptions.h"
 #include "feat/Feature.h"
@@ -47,10 +49,22 @@ builtin_interfaces::msg::Time timestamp(double t) {
   return rclcpp::Time(static_cast<int64_t>(std::llround(t*1e9)),RCL_ROS_TIME);
 }
 
-// Read-only diagnostics; no alternate EKF, no injection into state.
+// Native tracker read-only access. P28-B updates use the same StateHelper.
 class ObservableVio : public ov_msckf::VioManager {
  public:
   explicit ObservableVio(ov_msckf::VioManagerOptions& o):VioManager(o){}
+  StereoPixels stereo_pixels() {
+    StereoPixels result;
+    const auto obs=trackFEATS->get_last_obs();
+    const auto ids=trackFEATS->get_last_ids();
+    for(size_t cam=0;cam<2;++cam){
+      auto a=obs.find(cam);auto b=ids.find(cam);
+      if(a==obs.end()||b==ids.end()||a->second.size()!=b->second.size())continue;
+      for(size_t i=0;i<a->second.size();++i)result[cam].emplace(b->second[i],
+        Eigen::Vector2d(a->second[i].pt.x,a->second[i].pt.y));
+    }
+    return result;
+  }
   std::array<size_t,3> tracks_at(double t) {
     std::array<size_t,3> counts{};
     for (const auto& f:trackFEATS->get_feature_database()->features_containing(t)) {
@@ -125,6 +139,7 @@ class Node final:public rclcpp::Node {
     if(!parser->successful()||imu_topic.empty()||!std::isfinite(common_)||
        std::abs(offset_[0]-common_)>1e-8||std::abs(offset_[1]-common_)>1e-4)
       throw std::runtime_error("invalid OpenVINS config/shared stereo clock");
+    configure_extensions();
     app_=std::make_unique<ObservableVio>(options_);
     app_->set_raviro_async_policy(async_landmarks_,static_cast<size_t>(effective_down_budget),
                                   static_cast<size_t>(down_msckf_reserve));
@@ -144,6 +159,14 @@ class Node final:public rclcpp::Node {
     if(ncam_==3)
       down_=create_subscription<Image>(topics_[2],rclcpp::SensorDataQoS(),
         [this](Image::ConstSharedPtr m){receive_camera(2,m,nullptr);});
+    if(tof_mode_!="off") {
+      if(tof_debug_||tof_mode_=="observe")
+        tof_plane_pub_=create_publisher<std_msgs::msg::String>("/raviro/tof_plane",10);
+      tof_sub_=create_subscription<Image>(tof_topic_,rclcpp::SensorDataQoS(),
+        [this](Image::ConstSharedPtr m){receive_tof(m);});
+    }
+    RCLCPP_INFO(get_logger(),"P28-B bias_startup_prior=%d tof_mode=%s (not flight validated)",
+      int(bool(bias_prior_)),tof_mode_.c_str());
     RCLCPP_INFO(get_logger(),"P28-A OpenVINS %s; common shift %.9f, down shift %.9f, reorder %.1f ms; async landmarks=%d front SLAM=%d down SLAM=%d; IMU pose, NOT flight validated",
       ncam_==2?"stereo":"stereo+down", common_,offset_[2],reorder,int(async_landmarks_),
       options_.state_options.max_slam_features-effective_down_budget,effective_down_budget);
@@ -155,6 +178,149 @@ class Node final:public rclcpp::Node {
     if(worker_.joinable())worker_.join();
   }
  private:
+  void configure_extensions() {
+    const bool bias_enable=declare_parameter<bool>("bias.startup_prior",false);
+    BiasPriorOptions b;
+    b.window_sec=declare_parameter<double>("bias.prior_window_sec",.9);
+    b.search_sec=declare_parameter<double>("bias.prior_search_sec",4.);
+    b.sigma_floor=declare_parameter<double>("bias.prior_sigma_rad_s",.0007);
+    b.age_sigma=declare_parameter<double>("bias.prior_age_rw",.00015);
+    if(!std::isfinite(b.window_sec)||b.window_sec<.6||b.window_sec>2.||
+       !std::isfinite(b.search_sec)||b.search_sec<b.window_sec+.3||b.search_sec>10.||
+       !std::isfinite(b.sigma_floor)||b.sigma_floor<.0003||
+       !std::isfinite(b.age_sigma)||b.age_sigma<.00005)
+      throw std::runtime_error("invalid startup gyro prior parameters");
+    if(bias_enable){
+      if(options_.init_options.init_dyn_use||options_.try_zupt||
+         options_.state_options.do_calib_imu_intrinsics)
+        throw std::runtime_error("startup prior requires native static initializer, fixed IMU calibration, ZUPT off");
+      bias_prior_=std::make_unique<StartupBias>(b);bias_prior_status_="collecting";
+    }
+
+    tof_mode_=declare_parameter<std::string>("tof.mode","off");
+    tof_topic_=declare_parameter<std::string>("tof.topic","/tofsense_m/depth_image");
+    tof_frame_=declare_parameter<std::string>("tof.frame_id","tofsense_m_link");
+    tof_debug_=declare_parameter<bool>("tof.debug",false);
+    const auto model=declare_parameter<std::string>("tof.distance_model","axial");
+    if(model=="axial")tof_geometry_.model=DistanceModel::Axial;
+    else if(model=="radial")tof_geometry_.model=DistanceModel::Radial;
+    else throw std::runtime_error("tof.distance_model must be axial or radial");
+    tof_geometry_.fov_x=declare_parameter<double>("tof.fov_x_deg",45.);
+    tof_geometry_.fov_y=declare_parameter<double>("tof.fov_y_deg",45.);
+    tof_geometry_.min_range=declare_parameter<double>("tof.min_range_m",.05);
+    tof_geometry_.max_range=declare_parameter<double>("tof.max_range_m",3.);
+    tof_geometry_.scale=declare_parameter<double>("tof.range_scale",1.);
+    tof_geometry_.offset=declare_parameter<double>("tof.range_offset_m",0.);
+    tof_geometry_.inlier_m=declare_parameter<double>("tof.inlier_m",.03);
+    tof_geometry_.max_rms_m=declare_parameter<double>("tof.max_rms_m",.018);
+    tof_geometry_.coverage=declare_parameter<double>("tof.min_coverage",.55);
+    tof_geometry_.flip_u=declare_parameter<bool>("tof.flip_u",false);
+    tof_geometry_.flip_v=declare_parameter<bool>("tof.flip_v",false);
+    tof_geometry_.transpose=declare_parameter<bool>("tof.transpose",false);
+    const auto K=declare_parameter<std::vector<double>>("tof.K",std::vector<double>{});
+    const auto K_size=declare_parameter<int>("tof.K_size",8);
+    if(!K.empty()){
+      if(K.size()!=4||(K_size!=4&&K_size!=8))throw std::runtime_error("tof.K must contain fx,fy,cx,cy with tof.K_size=4 or 8");
+      std::copy(K.begin(),K.end(),tof_geometry_.K.begin());tof_geometry_.calibration_size=K_size;
+    }
+    tof_offset_=declare_parameter<double>("tof.timestamp_offset_sec",0.);
+    if((tof_mode_!="off"&&tof_mode_!="observe"&&tof_mode_!="fuse")||
+       !valid_geometry(tof_geometry_)||!std::isfinite(tof_offset_)||std::abs(tof_offset_)>.5||
+       tof_topic_.empty()||tof_frame_.empty())
+      throw std::runtime_error("invalid ToF mode, geometry or timestamp");
+    TofFusionOptions f;
+    f.sigma_m=declare_parameter<double>("tof.sigma_m",.045);
+    f.stamp_sigma_sec=declare_parameter<double>("tof.stamp_sigma_ms",25.)*.001;
+    f.match_sec=declare_parameter<double>("tof.match_ms",18.)*.001;
+    f.max_tilt_deg=declare_parameter<double>("tof.max_floor_tilt_deg",12.);
+    f.max_residual_m=declare_parameter<double>("tof.max_residual_m",.15);
+    f.max_update_hz=declare_parameter<double>("tof.max_update_hz",10.);
+    f.forget_sec=declare_parameter<double>("tof.forget_sec",.8);
+    const bool confirmed=declare_parameter<bool>("tof.extrinsic_confirmed",false);
+    const auto T=declare_parameter<std::vector<double>>("tof.T_imu_tof",std::vector<double>{});
+    if(!T.empty()){
+      if(T.size()!=16||!std::all_of(T.begin(),T.end(),[](double x){return std::isfinite(x);})||
+         std::abs(T[12])+std::abs(T[13])+std::abs(T[14])+std::abs(T[15]-1.)>1e-8)
+        throw std::runtime_error("tof.T_imu_tof must be a row-major 4x4 transform");
+      for(int r=0;r<3;++r){
+        for(int c=0;c<3;++c)f.R_I_T(r,c)=T[4*r+c];
+        f.t_I_T(r)=T[4*r+3];
+      }
+    }
+    if(!valid_fusion(f))throw std::runtime_error("invalid ToF fusion noise or extrinsics");
+    if(tof_mode_=="fuse"){
+      if(!confirmed||T.size()!=16)throw std::runtime_error("ToF fusion requires explicit T_imu_tof and extrinsic_confirmed=true; use observe for calibration");
+      if(options_.try_zupt)throw std::runtime_error("ToF candidate requires ZUPT-off native camera epochs");
+      tof_fusion_=std::make_unique<TofFusion>(f);
+    }
+  }
+  void receive_tof(const Image::ConstSharedPtr& m) {
+    const double t=seconds(m->header.stamp)+tof_offset_;
+    std::optional<TofPlane> plane;
+    if(m->encoding=="32FC1"&&m->header.frame_id==tof_frame_&&
+       (m->width==4||m->width==8)&&m->height==m->width){
+      auto depth=decode_depth(m->data,int(m->width),int(m->height),m->step,m->is_bigendian!=0);
+      if(depth)plane=fit_plane(t,int(m->width),*depth,tof_geometry_);
+    }
+    {
+      std::lock_guard<std::mutex> l(mtx_);
+      if(stop_||failed_)return;
+      ++tof_received_;
+      if(plane) {
+        ++tof_valid_;last_tof_plane_=*plane;
+        if(tof_fusion_)tof_queue_.push(*plane);
+      }else ++tof_invalid_;
+    }
+    if(tof_plane_pub_) {
+      std_msgs::msg::String msg;std::ostringstream out;
+      out<<std::fixed<<std::setprecision(9)<<"stamp_imu="<<t<<" valid="<<int(bool(plane));
+      if(plane)out<<std::setprecision(6)<<" normal_t="<<plane->normal.x()<<","<<plane->normal.y()<<","<<plane->normal.z()
+        <<" distance_m="<<plane->distance<<" inliers="<<plane->inliers<<" valid_zones="<<plane->valid<<" rms_m="<<plane->rms;
+      msg.data=out.str();tof_plane_pub_->publish(msg);
+    }
+  }
+  void update_extensions(const Queue::Entry& cam) {
+    auto st=app_->get_state();
+    if(bias_prior_&&!bias_prior_done_){
+      if(!app_->initialized()&&cam.group==0)
+        bias_prior_->front(cam.stamp+common_,app_->stereo_pixels(),options_.gravity_mag);
+      if(app_->initialized()){
+        bias_prior_done_=true;
+        const auto& p=bias_prior_->prior();
+        if(!p)bias_prior_status_="no_static_evidence";
+        else if(!StartupBias::independent(*p,app_->initialized_time()+common_,options_.init_options.init_window_time))
+          bias_prior_status_="overlap_or_old";
+        else {
+          const auto variance=bias_prior_->aged_variance(*p,st->_timestamp+common_,options_.imu_noises.sigma_wb);
+          bias_prior_sigma_=variance.cwiseSqrt();
+          bool accepted=apply_startup_gyro_prior(st,*p,variance,bias_prior_nis_);
+          bias_prior_status_=accepted?"accepted":"rejected";
+          if(accepted)app_->get_propagator()->invalidate_cache();
+        }
+      }
+    }
+    if(!tof_fusion_||!app_->initialized()||st->_timestamp!=cam.stamp||st->_timestamp<=last_backend_)return;
+    const double t=st->_timestamp+common_;
+    bool changed=tof_fusion_->expire(st,t);
+    std::optional<TofPlane> match;
+    {
+      std::lock_guard<std::mutex> l(mtx_);
+      match=tof_queue_.match(t,tof_fusion_->match_sec(),last_imu_);
+    }
+    if(match){
+      double max_w=0.;bool safe=true;size_t n=0;double nearest=INFINITY;
+      for(const auto& i:tof_motion_){
+        const double diff=std::abs(i.timestamp-t);
+        if(diff>.045)continue;
+        ++n;nearest=std::min(nearest,diff);
+        max_w=std::max(max_w,i.wm.norm());
+        if(std::abs(i.am.norm()-options_.gravity_mag)>3.5)safe=false;
+      }
+      safe=safe&&n>=2&&nearest<.025;
+      changed=tof_fusion_->update(st,*match,t,max_w,safe)||changed;
+    }
+    if(changed)app_->get_propagator()->invalidate_cache();
+  }
   void receive_imu(const Imu::ConstSharedPtr& m) {
     ov_core::ImuData d;
     d.timestamp=seconds(m->header.stamp);
@@ -234,6 +400,7 @@ class Node final:public rclcpp::Node {
           if(cam->stamp+common_<first_imu_) {++unbracketed_;continue;}
           const auto begin=Clock::now();
           app_->feed_measurement_camera(cam->value);
+          update_extensions(*cam);
           ++processed_[cam->group];
           auto c=app_->tracks_at(cam->stamp);
           for(int id:cam->value.sensor_ids) track_counts_[id]=c[id];
@@ -253,6 +420,15 @@ class Node final:public rclcpp::Node {
           if(!std::isfinite(last_imu_))first_imu_=imu.timestamp;
           last_imu_=imu.timestamp;
           app_->feed_measurement_imu(imu);
+          if(bias_prior_&&!bias_prior_done_&&!app_->initialized())bias_prior_->imu(imu.timestamp,imu.wm,imu.am);
+          if(tof_fusion_){
+            tof_motion_.push_back(imu);
+            while(!tof_motion_.empty()&&(tof_motion_.size()>512||tof_motion_.front().timestamp<imu.timestamp-.3))
+              tof_motion_.pop_front();
+            if(app_->initialized()&&tof_fusion_->active()&&
+               tof_fusion_->expire(app_->get_state(),imu.timestamp))
+              app_->get_propagator()->invalidate_cache();
+          }
           if(fast_hz_>0.&&imu.timestamp>=last_fast_+1./fast_hz_) publish_fast(imu.timestamp);
         }
         if(last_imu_-last_diag_>=1.)publish_diagnostics();
@@ -338,6 +514,24 @@ class Node final:public rclcpp::Node {
     pair("slam_pixels",fc.slam_pixels);
     pair("slam_init_attempted",fc.init_attempted);pair("slam_init_accepted",fc.init_accepted);
     pair("slam_init_pixels",fc.init_pixels);pair("slam_active",active);
+    s<<" bias_prior="<<bias_prior_status_<<" bias_prior_nis="<<bias_prior_nis_;
+    if(bias_prior_&&bias_prior_->prior()){
+      const auto& prior=*bias_prior_->prior();
+      s<<std::setprecision(6)<<" bias_prior_samples="<<prior.samples
+        <<" bias_prior_mean="<<prior.mean.x()<<","<<prior.mean.y()<<","<<prior.mean.z()
+        <<" bias_prior_sigma="<<bias_prior_sigma_.x()<<","<<bias_prior_sigma_.y()<<","<<bias_prior_sigma_.z()
+        <<std::setprecision(3);
+    }
+    s<<" tof_mode="<<tof_mode_;
+    if(tof_fusion_){
+      const auto& f=tof_fusion_->stats();
+      s<<" tof_active="<<int(tof_fusion_->active())<<" tof_init="<<f.init<<" tof_updates="<<f.updates
+       <<" tof_retire="<<f.retire<<" tof_geometry_reject="<<f.geometry_reject
+       <<" tof_motion_reject="<<f.motion_reject<<" tof_innovation_reject="<<f.innovation_reject
+       <<" tof_rate_skip="<<f.rate_skip<<" tof_plane_z="<<tof_fusion_->plane_z()
+       <<" tof_height_m="<<f.height_m<<" tof_residual_m="<<f.residual_m<<" tof_nis="<<f.nis
+       <<" tof_sigma_m="<<f.sigma_m<<" tof_match_ms="<<f.match_ms;
+    }
     {
       std::lock_guard<std::mutex> l(mtx_);
       s<<" cam_queue="<<queue_->size()<<" imu_queue="<<imus_.size()
@@ -347,6 +541,18 @@ class Node final:public rclcpp::Node {
         <<" cam_queue_max="<<queue_max_
         <<" arrival_lag_ms="<<arrival_lag_last_[0]<<","<<arrival_lag_last_[2]
         <<" arrival_lag_max_ms="<<arrival_lag_max_[0]<<","<<arrival_lag_max_[2];
+      if(tof_mode_!="off"){
+        s<<" tof_received="<<tof_received_<<" tof_valid="<<tof_valid_<<" tof_invalid="<<tof_invalid_
+         <<" tof_matched="<<tof_queue_.matched<<" tof_stale="<<tof_queue_.stale
+         <<" tof_duplicates="<<tof_queue_.duplicates<<" tof_overflow="<<tof_queue_.overflow
+         <<" tof_queue="<<tof_queue_.size();
+        if(last_tof_plane_) {
+          const auto& p=*last_tof_plane_;
+          s<<" tof_last_age_ms="<<(last_imu_-p.stamp)*1e3<<" tof_inliers="<<p.inliers
+           <<" tof_rms_m="<<p.rms<<" tof_normal_t="<<p.normal.x()<<","<<p.normal.y()<<","<<p.normal.z()
+           <<" tof_distance_m="<<p.distance;
+        }
+      }
     }
     s<<" received="<<received_[0].load()<<","<<received_[2].load()
       <<" dropped_rate="<<rate_drop_[0].load()<<","<<rate_drop_[2].load()<<" bad_image="<<bad_image_[0].load()<<","<<bad_image_[2].load();
@@ -360,6 +566,22 @@ class Node final:public rclcpp::Node {
   double common_=0.,fast_hz_=120.;
   bool debug_=false,stop_=false,async_landmarks_=false;
   std::unique_ptr<RateGate> down_rate_;
+  std::unique_ptr<StartupBias> bias_prior_;
+  bool bias_prior_done_=false;
+  std::string bias_prior_status_="off";
+  double bias_prior_nis_=NAN;
+  Eigen::Vector3d bias_prior_sigma_=Eigen::Vector3d::Constant(NAN);
+  std::string tof_mode_="off",tof_topic_,tof_frame_;
+  bool tof_debug_=false;
+  double tof_offset_=0.;
+  TofGeometryOptions tof_geometry_;
+  TofQueue tof_queue_;
+  std::unique_ptr<TofFusion> tof_fusion_;
+  std::optional<TofPlane> last_tof_plane_;
+  size_t tof_received_=0,tof_valid_=0,tof_invalid_=0;
+  std::deque<ov_core::ImuData> tof_motion_;
+  rclcpp::Subscription<Image>::SharedPtr tof_sub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr tof_plane_pub_;
   std::atomic<bool> failed_{false};
   std::array<std::string,3> topics_;
   std::array<double,3> offset_{};

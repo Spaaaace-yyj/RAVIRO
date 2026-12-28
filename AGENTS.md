@@ -1,5 +1,9 @@
 # RAVIRO 协作开发规则（所有 AI/开发者）
 
+## P28-B 当前开发规则
+冻结 p28a-async-multicamera@4e9d2126dc8b1f084107305549036eb66052206e；当前 p28b-bias-tof 仅新增显式可选启动 bias prior 与 ToF。保留 vendor GPL 和数学、默认行为及前/下视计数。不得伪造外参/ToF 厂商内参、用假 world Z/yaw、重复消费或把同源平面/像素当独立。先按 [P28-B](docs/reviews/P28B_20261228.md) 和 [标定](docs/TOF_CALIBRATION.md) 验证，另建经用户确认的分支；缺原生依赖与实物不能宣称通过。
+
+
 ## P28-A 当前开发规则
 当前主候选 `p28a-async-multicamera` 从冻结 `p28-openvins@9deea1b0b8ab432484ba4e2253ec6e2cce21a0d6` 独立派生。保持双目默认、标定、原生数学及 GPLv3+ 许可，三目变更可消融。原始 upstream blobs 不重写；显式 patch 清单校验。必须按分相机实际接受量与同包闭合/延迟/CPU 证据验收，不用伪造路标或降低健康标准；缺原始输入或 ROS 依赖不得宣称真实修复。参阅 [P28-A](docs/reviews/P28A_20261228.md)。
 

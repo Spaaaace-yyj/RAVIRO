@@ -1,0 +1,9 @@
+raviro_openvins:
+  ros__parameters:
+    # Opt in only when the first seconds are physically still. The prior is
+    # ignored if visual/IMU evidence is missing or native init overlaps.
+    bias.startup_prior: true
+    bias.prior_window_sec: 0.9
+    bias.prior_search_sec: 4.0
+    bias.prior_sigma_rad_s: 0.0007
+    bias.prior_age_rw: 0.00015

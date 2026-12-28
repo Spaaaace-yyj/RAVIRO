@@ -1,5 +1,9 @@
 > 2026-12-26 最新决策：先读 [P27-A 复核](reviews/P27A_20261226.md) 和 [分支索引](BRANCHES.md)。P26-U `77f1432d099df9265ecf188269e92aa5d727525f` 为当前冻结实测滤波基线，独立 `p27a-fixed-lag` 为非线性后端候选（只离线）。ToF 优先完成原始观测、zone/时间戳/标定及可重复模型；后续由主设计选择图优化因子还是独立 ESKF 候选。本文 P27.1/2 原为 ESKF 路线历史设计，不能直接在 P27-A 中开启 ToF 或删除互斥检查。并行开发须用户确认父 SHA，单独分支，不改主候选。
 
+## 2026-12-28 当前候选（优先于下文历史方案）
+P28-B 已在原生 OpenVINS 节点加入独立 ToF 模型、observe 与显式外参 fuse 入口，以 unknown horizontal plane Vec(1) 联合更新，不涉及旧 ESKF 中的 batch gauge guard。参考 [P28-B](reviews/P28B_20261228.md) 和 [标定](TOF_CALIBRATION.md)。下一阶段从用户确认的冻结 SHA 分支做真实模型/外参/时间配准与原生 covariance 测试；后续精确异步、共享 plane 的下视深度更新、冲击失效隔离。下文仅保留 P27 历史设计，不可直接修改旧 ESKF 开关。
+
+
 > 2026-12-25 更新：用户尚未交接 DeepSeek。先完成 P26-P 复核；后续接手时从用户确认的冻结 SHA 创建候选，而不是自行选未验收版本。
 
 # DeepSeek 后续工作：P27 ToF 融合与稳定性/性能
