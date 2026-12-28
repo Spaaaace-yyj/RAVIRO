@@ -9,4 +9,5 @@ raviro_openvins:
     bias.prior_search_sec: 8.0
     bias.prior_sigma_rad_s: 0.0007
     bias.prior_age_rw: 0.00015
-    tof.mode: off
+    # Quoted: YAML 1.1 treats bare off as a boolean.
+    tof.mode: "off"

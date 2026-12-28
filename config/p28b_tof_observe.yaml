@@ -2,10 +2,10 @@ raviro_openvins:
   ros__parameters:
     # No measurement enters the filter in observe mode. Default distance
     # definition is a hypothesis until wall test on actual TOFSense-M.
-    tof.mode: observe
+    tof.mode: "observe"
     tof.topic: /tofsense_m/depth_image
     tof.frame_id: tofsense_m_link
-    tof.distance_model: axial
+    tof.distance_model: "axial"
     tof.fov_x_deg: 45.0
     tof.fov_y_deg: 45.0
     tof.flip_u: false

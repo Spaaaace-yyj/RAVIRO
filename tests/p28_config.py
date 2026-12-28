@@ -43,4 +43,16 @@ with tempfile.TemporaryDirectory() as t:
     assert b['cam2']['cam_overlaps']==[]
     assert stereo['num_pts']//2==three['num_pts']//3
     assert stereo['init_max_features']//2==three['init_max_features']//3
+# ROS parameter YAML string enums must remain strings under YAML 1.1.
+# PyYAML reproduces the bare off/on -> bool issue; this is an offline check,
+# not a substitute for exercising rcl_yaml_param_parser on target hardware.
+bias=read(ROOT/'config/p28c_a7z_bias.yaml')['raviro_openvins']['ros__parameters']
+tof=read(ROOT/'config/p28b_tof_observe.yaml')['raviro_openvins']['ros__parameters']
+assert type(bias['tof.mode']) is str and bias['tof.mode']=='off'
+assert type(tof['tof.mode']) is str and tof['tof.mode']=='observe'
+assert type(tof['tof.distance_model']) is str and tof['tof.distance_model']=='axial'
+assert type(bias['bias.startup_prior']) is bool and bias['bias.startup_prior']
+assert type(bias['bias.prior_search_sec']) is float and bias['bias.prior_search_sec']==8.
+assert type(tof['tof.extrinsic_confirmed']) is bool and not tof['tof.extrinsic_confirmed']
+print('P28 ROS parameter YAML enum types verified')
 print('P28 calibration, matched profiles and original upstream blobs + six explicit P28-A patches verified')
