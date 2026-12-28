@@ -15,7 +15,7 @@
 
 static void check(bool v,const char* message){if(!v)throw std::runtime_error(message);}
 int main(int argc,char** argv) {
-  check(argc==2,"P28 config directory missing");
+  check(argc==2||(argc==3&&std::string(argv[2])=="--no-active-viz"),"P28 config directory missing / invalid flag");
   auto parser=std::make_shared<ov_core::YamlParser>(std::string(argv[1])+"/three/estimator_config.yaml");
   ov_msckf::VioManagerOptions o;o.print_and_load(parser);
   check(parser->successful(),"config load");
@@ -24,6 +24,7 @@ int main(int argc,char** argv) {
   o.try_zupt=false;
   ov_msckf::VioManager manager(o);
   manager.set_raviro_async_policy(true,10,10);
+  if(argc==3)manager.set_raviro_active_visualization(false);
   auto state=manager.get_state();
   // A translation transverse to both rigs' optical axes at a constant
   // velocity, with points in each rig's field of view at the middle of

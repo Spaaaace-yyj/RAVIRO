@@ -23,5 +23,12 @@ int main() {
   require(q.pop(13.1)->group==0); require(q.pop(13.1)->group==2);
   for(int i=0;i<6;++i)q.push(14.+i,0,i);
   require(q.overflow==2 && q.size()==4); require(q.pop(20.)->value==2);
+  Q rt(.07,8);
+  rt.push(30.,0,1);rt.push(30.01,2,2);rt.push(30.2,0,3);
+  rt.discard_before(30.15);
+  require(rt.size()==1&&rt.stale==2&&rt.stale_by_group[0]==1&&rt.stale_by_group[2]==1);
+  require(rt.overflow==0&&rt.late==0&&!rt.ready(30.25));
+  require(rt.pop(30.28)->value==3);
+  require(!rt.push(30.1,0,4)&&rt.late==1);
   std::cout<<"P28 queue: clock retiming, reorder, independent cameras, duplicate/overflow OK\n";
 }

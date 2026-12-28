@@ -255,6 +255,8 @@ void VioManager::feed_measurement_simulation(double timestamp, const std::vector
 
 void VioManager::track_image_and_update(const ov_core::CameraData &message_const) {
 
+  raviro_stage_ms.fill(0.0);
+
   // Start timing
   rT1 = boost::posix_time::microsec_clock::local_time();
 
@@ -287,6 +289,7 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
     trackARUCO->feed_new_camera(message);
   }
   rT2 = boost::posix_time::microsec_clock::local_time();
+  raviro_stage_ms[0] = (rT2 - rT1).total_microseconds() * 1e-3;
 
   // Check if we should do zero-velocity, if so update the state with it
   // Note that in the case that we only use in the beginning initialization phase
@@ -341,6 +344,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     propagator->propagate_and_clone(state, message.timestamp);
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
+  raviro_stage_ms[1] = (rT3 - rT2).total_microseconds() * 1e-3;
   if (raviro_async_enabled && state->_timestamp == message.timestamp &&
       state->_clones_IMU.count(message.timestamp))
     raviro_clone_history.observe(message.timestamp, message.sensor_ids, state->margtimestep());
@@ -629,7 +633,8 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   if (message.sensor_ids.at(0) == 0) {
 
     // Re-triangulate features
-    retriangulate_active_tracks(message);
+    if (raviro_active_visualization)
+      retriangulate_active_tracks(message);
 
     // Clear the MSCKF features only on the base camera
     // Thus we should be able to visualize the other unique camera stream
@@ -682,6 +687,11 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   double time_slam_delay = (rT6 - rT5).total_microseconds() * 1e-6;
   double time_marg = (rT7 - rT6).total_microseconds() * 1e-6;
   double time_total = (rT7 - rT1).total_microseconds() * 1e-6;
+
+  raviro_stage_ms[2] = time_msckf * 1e3;
+  raviro_stage_ms[3] = time_slam_update * 1e3;
+  raviro_stage_ms[4] = time_slam_delay * 1e3;
+  raviro_stage_ms[5] = time_marg * 1e3;
 
   // Timing information
   PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for tracking\n" RESET, time_track);

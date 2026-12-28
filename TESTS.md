@@ -1,5 +1,8 @@
 # 验证记录
 
+## P28-D（2026-12-28）
+[P28-C A7Z 延迟复算与 P28-D 测试](docs/reviews/P28D_20261228.md)。纯队列、YAML/vendor 链、隔离 native fast mean/covariance 与时钟及 gap/stale guard 通过。完整 native CTest（含无 active viz 三目融合）、ROS 构建、A7Z 实测/规划共载未运行。新 `tools/analyze_p28_latency.py` 不依赖 ROS/固定运动窗，测相对年龄和实际接收间隔。
+
 ## P28-C（2026-12-28）
 [P28-B 实包复核与 A7Z 指令](docs/reviews/P28C_20261228.md)：prior 未生效且 ToF off。新增 p28c_tof_mount_audit、bias 拒绝计数测试；合成测试和 vendor/config 审计通过，ROS2 原生构建及实机仍未执行。
 

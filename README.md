@@ -1,5 +1,8 @@
 # RAVIRO
 
+## P28-D A7Z 实时性候选（当前）
+冻结 P28-C 实机结果，新增独立原生 IMU 高频预测、分离 IMU ROS 回调、可选关闭不参与估计的活跃点云重建、图像共享及有界图像 deadline。ToF 保持 off，原生 EKF/标定不变。先 15/10Hz 同负载 A/B，再阶梯提高实际驱动频率。详见 [P28-D 复盘、启动/测试命令](docs/reviews/P28D_20261228.md)。本地隔离数值与队列测试通过；ROS/A7Z 性能待测，不能用于飞控闭环。
+
 ## P28-C A7Z 实机接入候选（当前）
 P28-B bias 实测 no_static_evidence，实际未更新；相对第二圈 0.520m / 7.27°。冻结 P28-B，P28-C 增加 bias/ToF 拒绝诊断、分相机耗时、8s 可选 live prior 搜索及 cam2 粗外参方向验证工具；不改原生估计器和门限。参见 [P28-C](docs/reviews/P28C_20261228.md) 与 [ToF 标定](docs/TOF_CALIBRATION.md)。台架/手持拆桨验收，未经实物与 A7Z 验证不用于闭环。
 

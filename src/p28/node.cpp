@@ -3,6 +3,7 @@
 // See third_party/open_vins/LICENSE for the upstream implementation.
 #include "camera_queue.h"
 #include "rate_gate.h"
+#include "fast_prediction.h"
 #include "bias_update.h"
 #include "tof_fusion.h"
 #include "core/VioManager.h"
@@ -22,6 +23,7 @@
 #include <message_filters/synchronizer.h>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/executors/multi_threaded_executor.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -42,7 +44,13 @@ using Image=sensor_msgs::msg::Image;
 using Imu=sensor_msgs::msg::Imu;
 using Odom=nav_msgs::msg::Odometry;
 using Policy=message_filters::sync_policies::ApproximateTime<Image,Image>;
-using Queue=CameraQueue<ov_core::CameraData>;
+struct QueuedCamera {
+  ov_core::CameraData data;
+  // In mono8 shared-input mode cv::Mat alone does NOT retain the ROS
+  // message; keep cv_bridge ownership until native preprocessing finishes.
+  std::array<cv_bridge::CvImageConstPtr,2> owners;
+};
+using Queue=CameraQueue<QueuedCamera>;
 using Clock=std::chrono::steady_clock;
 double seconds(const builtin_interfaces::msg::Time& t) { return t.sec+t.nanosec*1e-9; }
 builtin_interfaces::msg::Time timestamp(double t) {
@@ -111,6 +119,10 @@ class Node final:public rclcpp::Node {
     const auto down_hz=declare_parameter<double>("down_rate_hz",options_.track_frequency);
     const auto jitter_ms=declare_parameter<double>("down_jitter_ms",3.);
     if(phase&&ncam_==3)down_rate_=std::make_unique<RateGate>(down_hz,jitter_ms*1e-3);
+    const auto front_hz=declare_parameter<double>("front_rate_hz",0.);
+    if(!std::isfinite(front_hz)||front_hz<0.||front_hz>options_.track_frequency)
+      throw std::runtime_error("invalid front_rate_hz (0 keeps native throttle)");
+    if(front_hz>0.)front_rate_=std::make_unique<RateGate>(front_hz,jitter_ms*1e-3);
     const auto reorder=declare_parameter<double>("reorder_ms",ncam_==3?70.:0.);
     if(!std::isfinite(reorder)||reorder<0.||reorder>150.)
       throw std::runtime_error("reorder_ms must be in [0,150]");
@@ -124,6 +136,26 @@ class Node final:public rclcpp::Node {
     if(!std::isfinite(fast_hz_)||fast_hz_<0.)throw std::runtime_error("invalid fast_hz");
     imu_limit_=declare_parameter<int>("imu_queue_limit",2048);
     if(imu_limit_<20)throw std::runtime_error("invalid IMU queue limit");
+    // Opt-in P28-D policy. Default retains P28-C scheduling and output.
+    independent_fast_=declare_parameter<bool>("realtime.independent_fast",false)&&fast_hz_>0.;
+    active_viz_=declare_parameter<bool>("realtime.active_visualization",true);
+    parallel_input_=declare_parameter<bool>("realtime.parallel_input",false);
+    share_input_=declare_parameter<bool>("realtime.share_input_images",false);
+    // Native histogram/CLAHE allocate their own persistent tracking image.
+    // NONE can retain ROS-backed pixels after this queue entry is destroyed.
+    share_input_=share_input_&&options_.histogram_method!=ov_core::TrackBase::NONE;
+    deadline_ms_=declare_parameter<double>("realtime.camera_deadline_ms",0.);
+    imu_priority_ms_=declare_parameter<double>("realtime.imu_priority_ms",0.);
+    fast_anchor_ms_=declare_parameter<double>("realtime.fast_anchor_max_ms",400.);
+    fast_gap_ms_=declare_parameter<double>("realtime.fast_imu_gap_ms",80.);
+    fast_lag_ms_=declare_parameter<double>("realtime.fast_publish_lag_ms",40.);
+    if(!std::isfinite(deadline_ms_)||deadline_ms_<0.||
+       (deadline_ms_>0.&&(deadline_ms_<reorder+40.||deadline_ms_>1000.))||
+       !std::isfinite(imu_priority_ms_)||imu_priority_ms_<0.||imu_priority_ms_>1000.||
+       !std::isfinite(fast_anchor_ms_)||fast_anchor_ms_<100.||fast_anchor_ms_>1000.||
+       !std::isfinite(fast_gap_ms_)||fast_gap_ms_<20.||fast_gap_ms_>200.||
+       !std::isfinite(fast_lag_ms_)||fast_lag_ms_<10.||fast_lag_ms_>200.)
+      throw std::runtime_error("invalid P28-D realtime limits");
     std::string imu_topic;
     parser->parse_external("relative_config_imu","imu0","rostopic",imu_topic);
     for(int i=0;i<ncam_;++i) {
@@ -135,20 +167,34 @@ class Node final:public rclcpp::Node {
       if(resolution.size()!=2||resolution[0]<=0||resolution[1]<=0||topics_[i].empty()||!std::isfinite(offset_[i]))
         throw std::runtime_error("invalid camera calibration: "+cam);
       dimensions_[i]={resolution[0],resolution[1]};
+      if(share_input_&&!options_.use_mask)
+        empty_masks_[i]=cv::Mat::zeros(resolution[1],resolution[0],CV_8UC1);
     }
     if(!parser->successful()||imu_topic.empty()||!std::isfinite(common_)||
        std::abs(offset_[0]-common_)>1e-8||std::abs(offset_[1]-common_)>1e-4)
       throw std::runtime_error("invalid OpenVINS config/shared stereo clock");
     configure_extensions();
+    if(independent_fast_&&(options_.state_options.do_calib_imu_intrinsics||
+                          options_.try_zupt||tof_fusion_))
+      throw std::runtime_error("P28-D independent prediction requires fixed IMU intrinsics, ZUPT off, ToF off/observe");
     app_=std::make_unique<ObservableVio>(options_);
+    app_->set_raviro_active_visualization(active_viz_);
+    if(independent_fast_)
+      predictor_=std::make_unique<FastPrediction>(options_.state_options,options_.imu_noises,
+                   options_.gravity_mag,fast_anchor_ms_*1e-3,fast_gap_ms_*1e-3);
     app_->set_raviro_async_policy(async_landmarks_,static_cast<size_t>(effective_down_budget),
                                   static_cast<size_t>(down_msckf_reserve));
     odom_=create_publisher<Odom>("/raviro/odometry",10);
     fast_=create_publisher<Odom>("/raviro/imu_propagate",10);
     diagnostics_=create_publisher<std_msgs::msg::String>("/raviro/p28_diagnostics",10);
     tracks_=create_publisher<Image>("/raviro/debug/openvins_tracks",rclcpp::SensorDataQoS());
+    rclcpp::SubscriptionOptions imu_options;
+    if(parallel_input_) {
+      imu_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      imu_options.callback_group=imu_group_;
+    }
     imu_sub_=create_subscription<Imu>(imu_topic,rclcpp::SensorDataQoS(),
-      [this](Imu::ConstSharedPtr m){receive_imu(m);});
+      [this](Imu::ConstSharedPtr m){receive_imu(m);},imu_options);
     // Same ROS2 ApproximateTime policy/queue as upstream native stereo; a
     // physical skew bound prevents accidental pairing with adjacent frames.
     left_=std::make_unique<message_filters::Subscriber<Image>>(this,topics_[0],rmw_qos_profile_sensor_data);
@@ -170,12 +216,24 @@ class Node final:public rclcpp::Node {
     RCLCPP_INFO(get_logger(),"P28-A OpenVINS %s; common shift %.9f, down shift %.9f, reorder %.1f ms; async landmarks=%d front SLAM=%d down SLAM=%d; IMU pose, NOT flight validated",
       ncam_==2?"stereo":"stereo+down", common_,offset_[2],reorder,int(async_landmarks_),
       options_.state_options.max_slam_features-effective_down_budget,effective_down_budget);
-    worker_=std::thread(&Node::work,this);
+    RCLCPP_INFO(get_logger(),"P28-D fast=%d active_viz=%d deadline=%.1f ms IMU priority=%.1f ms",
+       int(independent_fast_),int(active_viz_),deadline_ms_,imu_priority_ms_);
+    try {
+      if(independent_fast_)fast_worker_=std::thread(&Node::work_fast,this);
+      worker_=std::thread(&Node::work,this);
+    } catch(...) {
+      {std::lock_guard<std::mutex> l(mtx_);stop_=true;}
+      fast_cv_.notify_all();
+      if(fast_worker_.joinable())fast_worker_.join();
+      throw;
+    }
   }
+  bool parallel_input_enabled() const {return parallel_input_;}
   ~Node() override {
     {std::lock_guard<std::mutex> l(mtx_); stop_=true;}
-    cv_.notify_all();
+    cv_.notify_all();fast_cv_.notify_all();
     if(worker_.joinable())worker_.join();
+    if(fast_worker_.joinable())fast_worker_.join();
   }
  private:
   void configure_extensions() {
@@ -351,12 +409,16 @@ class Node final:public rclcpp::Node {
       if(!d.wm.allFinite()||!d.am.allFinite()||!std::isfinite(d.timestamp)||d.timestamp<=last_imu_input_) {
         ++imu_reject_; return;
       }
-      if(imus_.size()>=static_cast<size_t>(imu_limit_)) {
+      if(imus_.size()>=static_cast<size_t>(imu_limit_)||
+         (independent_fast_&&fast_imus_.size()>=static_cast<size_t>(imu_limit_))) {
         failed_=true;
         RCLCPP_ERROR(get_logger(),"P28 IMU queue overflow: stopping estimator, never skip IMU samples silently");
-      }else{last_imu_input_=d.timestamp; imus_.push_back(d);}
+      }else{
+        last_imu_input_=d.timestamp;imus_.push_back(d);
+        if(independent_fast_)fast_imus_.push_back(d);
+      }
     }
-    cv_.notify_one();
+    cv_.notify_one();fast_cv_.notify_one();
   }
   void receive_stereo(const Image::ConstSharedPtr& a,const Image::ConstSharedPtr& b) {receive_camera(0,a,b);}
   void receive_camera(int group,const Image::ConstSharedPtr& a,const Image::ConstSharedPtr& b) {
@@ -366,11 +428,13 @@ class Node final:public rclcpp::Node {
     // uses the independent phase-locked gate, robust to timestamp jitter.
     if(group==2 && down_rate_) {
       if(!down_rate_->accept(raw)) {++rate_drop_[group];return;}
+    } else if(group==0 && front_rate_) {
+      if(!front_rate_->accept(raw)) {++rate_drop_[group];return;}
     } else {
       if(raw<last_camera_input_[group]+1./options_.track_frequency) {++rate_drop_[group];return;}
       last_camera_input_[group]=raw;
     }
-    ov_core::CameraData d;
+    QueuedCamera queued; auto& d=queued.data;
     d.timestamp=group==0?raw:Queue::retime(raw,offset_[2],common_);
     try {
       for(int i=0;i<(b?2:1);++i) {
@@ -380,8 +444,10 @@ class Node final:public rclcpp::Node {
         if(view->image.cols!=dimensions_[id][0]||view->image.rows!=dimensions_[id][1])
           throw std::runtime_error("image dimensions differ from fixed calibration");
         d.sensor_ids.push_back(id);
-        d.images.push_back(view->image.clone());
-        d.masks.push_back(options_.use_mask?options_.masks.at(id):cv::Mat::zeros(view->image.size(),CV_8UC1));
+        if(share_input_) {queued.owners[i]=view;d.images.push_back(view->image);}
+        else d.images.push_back(view->image.clone());
+        d.masks.push_back(options_.use_mask?options_.masks.at(id):
+            (share_input_?empty_masks_[id]:cv::Mat(cv::Mat::zeros(view->image.size(),CV_8UC1))));
       }
     }catch(const std::exception& e){
       ++bad_image_[group]; RCLCPP_WARN(get_logger(),"P28 camera %d: %s",group,e.what());return;
@@ -394,7 +460,7 @@ class Node final:public rclcpp::Node {
         arrival_lag_last_[group]=lag_ms;
         arrival_lag_max_[group]=std::max(arrival_lag_max_[group],lag_ms);
       }
-      queue_->push(d.timestamp,group,std::move(d));
+      queue_->push(d.timestamp,group,std::move(queued));
       queue_max_=std::max(queue_max_,queue_->size());
     }
     cv_.notify_one();
@@ -411,18 +477,27 @@ class Node final:public rclcpp::Node {
           std::unique_lock<std::mutex> l(mtx_);
           cv_.wait(l,[&]{return stop_||failed_||!imus_.empty()||queue_->ready(last_imu_-common_);});
           if(stop_||failed_)break;
-          // Process already-ready image before consuming further IMU.
-          cam=queue_->pop(last_imu_-common_);
+          // Deadline relative to newest accepted IMU (same calibrated
+          // clock), never wall time; do not treat a stale frame as timely.
+          if(deadline_ms_>0.&&std::isfinite(last_imu_input_))
+            queue_->discard_before(last_imu_input_-common_-deadline_ms_*1e-3);
+          const bool priority=imu_priority_ms_>0.&&!imus_.empty()&&
+              (!std::isfinite(last_imu_)||last_imu_input_-last_imu_>imu_priority_ms_*1e-3);
+          if(priority)++imu_priority_count_;
+          else cam=queue_->pop(last_imu_-common_);
           if(!cam&&!imus_.empty()) {imu=imus_.front();imus_.pop_front();have_imu=true;}
         }
         if(cam) {
           if(cam->stamp+common_<first_imu_) {++unbracketed_;continue;}
           const auto begin=Clock::now();
-          app_->feed_measurement_camera(cam->value);
+          app_->feed_measurement_camera(cam->value.data);
           update_extensions(*cam);
           ++processed_[cam->group];
+          const auto& stages=app_->get_raviro_stage_ms();
+          for(size_t i=0;i<stages.size();++i)
+            stage_sum_[cam->group][i]+=std::max(0.,stages[i]);
           auto c=app_->tracks_at(cam->stamp);
-          for(int id:cam->value.sensor_ids) track_counts_[id]=c[id];
+          for(int id:cam->value.data.sensor_ids) track_counts_[id]=c[id];
           const auto s=app_->get_state();
           if(app_->initialized() && s->_timestamp>last_backend_) publish_backend();
           if(debug_&&tracks_->get_subscription_count()) {
@@ -450,12 +525,13 @@ class Node final:public rclcpp::Node {
                tof_fusion_->expire(app_->get_state(),imu.timestamp))
               app_->get_propagator()->invalidate_cache();
           }
-          if(fast_hz_>0.&&imu.timestamp>=last_fast_+1./fast_hz_) publish_fast(imu.timestamp);
+          if(!independent_fast_&&fast_hz_>0.&&imu.timestamp>=last_fast_+1./fast_hz_) publish_fast(imu.timestamp);
         }
         if(last_imu_-last_diag_>=1.)publish_diagnostics();
       }
     }catch(const std::exception& e){
       {std::lock_guard<std::mutex> l(mtx_);failed_=true;}
+      fast_cv_.notify_all();
       RCLCPP_ERROR(get_logger(),"P28 estimator stopped: %s",e.what());
     }
     if(failed_) {
@@ -483,7 +559,13 @@ class Node final:public rclcpp::Node {
     for(int r=0;r<6;++r)for(int c=0;c<6;++c)m.pose.covariance[6*r+c]=cov(r,c);
     for(int r=0;r<3;++r)for(int c=0;c<3;++c)m.twist.covariance[6*r+c]=cv(r,c);
     for(int i=3;i<6;++i)m.twist.covariance[6*i+i]=1e6; // angular rate not a backend state
-    last_backend_=s->_timestamp;odom_->publish(m);
+    last_backend_=s->_timestamp;
+    if(independent_fast_) {
+      const auto snapshot=FastSnapshot::capture(s,app_->initialized_time());
+      {std::lock_guard<std::mutex> l(mtx_);pending_fast_=snapshot;}
+      fast_cv_.notify_one();
+    }
+    if(!failed_)odom_->publish(m);
   }
   void publish_fast(double t) {
     // Upstream fast propagation and native one-second post-init guard.
@@ -491,6 +573,9 @@ class Node final:public rclcpp::Node {
     Eigen::Matrix<double,13,1> x;
     Eigen::Matrix<double,12,12> c;
     if(!app_->get_propagator()->fast_state_propagate(app_->get_state(),t,x,c))return;
+    send_fast(t,x,c);
+  }
+  void send_fast(double t,const Eigen::Matrix<double,13,1>& x,const Eigen::Matrix<double,12,12>& c) {
     if(!x.allFinite()||!c.allFinite())throw std::runtime_error("nonfinite propagated state");
     Odom m; pose(m,x.segment<4>(0),x.segment<3>(4),t);
     m.twist.twist.linear.x=x(7);m.twist.twist.linear.y=x(8);m.twist.twist.linear.z=x(9);
@@ -499,7 +584,48 @@ class Node final:public rclcpp::Node {
     for(int i=0;i<6;++i)for(int j=0;j<6;++j){
       m.pose.covariance[6*i+j]=c(map[i],map[j]);m.twist.covariance[6*i+j]=c(i+6,j+6);
     }
-    last_fast_=t;fast_->publish(m);
+    if(!failed_) {last_fast_=t;fast_->publish(m);}
+  }
+  void work_fast() {
+    try {
+      RateGate gate(fast_hz_,std::min(.001,.1/fast_hz_));
+      while(true) {
+        std::deque<ov_core::ImuData> batch;
+        std::optional<FastSnapshot> snapshot;
+        {
+          std::unique_lock<std::mutex> l(mtx_);
+          fast_cv_.wait(l,[&]{return stop_||failed_||!fast_imus_.empty()||pending_fast_.has_value();});
+          if(stop_||failed_)break;
+          batch.swap(fast_imus_);snapshot.swap(pending_fast_);
+        }
+        for(const auto& i:batch)predictor_->feed(i);
+        if(snapshot){predictor_->reset(*snapshot);++fast_snapshots_;}
+        if(batch.empty())continue;
+        const double t=batch.back().timestamp;
+        if(!gate.accept(t))continue;
+        Eigen::Matrix<double,13,1> x;
+        Eigen::Matrix<double,12,12> c;
+        const auto start=Clock::now();
+        const auto result=predictor_->predict(t,x,c);
+        fast_anchor_age_.store((t-predictor_->anchor())*1e3);
+        if(result!=FastResult::Ok) {
+          if(result==FastResult::Stale)++fast_stale_;
+          else if(result==FastResult::Gap)++fast_gap_;
+          else if(result==FastResult::Unbracketed)++fast_unbracketed_;
+          continue;
+        }
+        // Suppress catch-up bursts when this worker itself gets descheduled.
+        {std::lock_guard<std::mutex> l(mtx_);
+          if(stop_||failed_)break;
+          if(last_imu_input_-t>fast_lag_ms_*1e-3){++fast_overage_;continue;}}
+        fast_predict_ms_.store(std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+        send_fast(t,x,c);++fast_published_;
+      }
+    }catch(const std::exception& e) {
+      {std::lock_guard<std::mutex> l(mtx_);failed_=true;}
+      cv_.notify_all();
+      RCLCPP_ERROR(get_logger(),"P28-D independent prediction stopped: %s",e.what());
+    }
   }
   void publish_diagnostics() {
     last_diag_=last_imu_;
@@ -519,7 +645,7 @@ class Node final:public rclcpp::Node {
       <<" stereo_processed="<<processed_[0]<<" down_processed="<<processed_[2]
       <<" tracks_remaining="<<track_counts_[0]<<","<<track_counts_[1]<<","<<track_counts_[2]
       <<" native_msckf_points="<<app_->get_good_features_MSCKF().size()
-      <<" slam_points="<<app_->get_features_SLAM().size()
+      <<" slam_points="<<st->_features_SLAM.size()
       <<" cam_ms="<<last_camera_ms_<<" cam_max_ms="<<max_camera_ms_
       <<" unbracketed="<<unbracketed_
       <<" clones="<<st->_clones_IMU.size();
@@ -547,6 +673,17 @@ class Node final:public rclcpp::Node {
     s<<" cam_mean_ms_by_group="<<camera_total_ms_[0]/std::max(size_t(1),processed_[0])
      <<","<<camera_total_ms_[2]/std::max(size_t(1),processed_[2])
      <<" cam_max_ms_by_group="<<camera_group_max_ms_[0]<<","<<camera_group_max_ms_[2];
+    s<<" realtime_fast="<<int(independent_fast_)<<" active_viz="<<int(active_viz_)
+     <<" front_phase_gate="<<int(bool(front_rate_))<<" parallel_input="<<int(parallel_input_)<<" shared_input="<<int(share_input_)
+     <<" imu_priority_count="<<imu_priority_count_
+     <<" fast_snapshots="<<fast_snapshots_.load()<<" fast_published="<<fast_published_.load()
+     <<" fast_stale="<<fast_stale_.load()<<" fast_gap="<<fast_gap_.load()
+     <<" fast_unbracketed="<<fast_unbracketed_.load()<<" fast_overage="<<fast_overage_.load()
+     <<" fast_anchor_age_ms="<<fast_anchor_age_.load()<<" fast_predict_ms="<<fast_predict_ms_.load();
+    for(int group:{0,2}) {
+      s<<" native_stage_mean_ms_"<<group<<"=";
+      for(size_t i=0;i<6;++i)s<<(i?",":"")<<stage_sum_[group][i]/std::max(size_t(1),processed_[group]);
+    }
     if(bias_prior_&&bias_prior_->prior()){
       const auto& prior=*bias_prior_->prior();
       s<<std::setprecision(6)<<" bias_prior_samples="<<prior.samples
@@ -569,6 +706,8 @@ class Node final:public rclcpp::Node {
       std::lock_guard<std::mutex> l(mtx_);
       s<<" cam_queue="<<queue_->size()<<" imu_queue="<<imus_.size()
         <<" late="<<queue_->late<<" overflow="<<queue_->overflow<<" imu_reject="<<imu_reject_
+        <<" stale="<<queue_->stale<<" stale_by_group="<<queue_->stale_by_group[0]<<","<<queue_->stale_by_group[2]
+        <<" fast_imu_queue="<<fast_imus_.size()
         <<" late_by_group="<<queue_->late_by_group[0]<<","<<queue_->late_by_group[2]
         <<" overflow_by_group="<<queue_->overflow_by_group[0]<<","<<queue_->overflow_by_group[2]
         <<" cam_queue_max="<<queue_max_
@@ -604,7 +743,21 @@ class Node final:public rclcpp::Node {
   int ncam_=0,imu_limit_=2048;
   double common_=0.,fast_hz_=120.;
   bool debug_=false,stop_=false,async_landmarks_=false;
-  std::unique_ptr<RateGate> down_rate_;
+  std::unique_ptr<RateGate> front_rate_,down_rate_;
+  bool independent_fast_=false,active_viz_=true,parallel_input_=false,share_input_=false;
+  std::array<cv::Mat,3> empty_masks_;
+  rclcpp::CallbackGroup::SharedPtr imu_group_;
+  double deadline_ms_=0.,imu_priority_ms_=0.,fast_anchor_ms_=400.,fast_gap_ms_=80.,fast_lag_ms_=40.;
+  size_t imu_priority_count_=0;
+  std::array<std::array<double,6>,3> stage_sum_{};
+  std::unique_ptr<FastPrediction> predictor_;
+  std::optional<FastSnapshot> pending_fast_;
+  std::deque<ov_core::ImuData> fast_imus_;
+  std::condition_variable fast_cv_;
+  std::thread fast_worker_;
+  std::atomic<size_t> fast_snapshots_{0},fast_published_{0},fast_stale_{0},
+                      fast_gap_{0},fast_unbracketed_{0},fast_overage_{0};
+  std::atomic<double> fast_anchor_age_{NAN},fast_predict_ms_{NAN};
   std::unique_ptr<StartupBias> bias_prior_;
   bool bias_prior_done_=false;
   std::string bias_prior_status_="off";
@@ -652,7 +805,12 @@ int main(int argc,char** argv) {
   int result=0;
   try {
     auto node=std::make_shared<raviro::p28::Node>();
-    rclcpp::spin(node);
+    if(node->parallel_input_enabled()) {
+      // Only separate the IMU callback from image/ToF callbacks. All camera
+      // sync and phase gates remain mutually exclusive in the default group.
+      rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(),2);
+      executor.add_node(node);executor.spin();
+    }else rclcpp::spin(node);
   }catch(const std::exception& e) {
     std::fprintf(stderr,"P28 startup failed: %s\n",e.what());result=1;
   }

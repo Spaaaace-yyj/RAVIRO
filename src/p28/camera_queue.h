@@ -52,9 +52,18 @@ template<class T> class CameraQueue {
     last_=next.stamp; last_group_=next.group;
     return next;
   }
+  // Deadline shedding is separate from late/overflow and never changes
+  // the time of an accepted measurement. External owner holds the mutex.
+  void discard_before(double cutoff) {
+    while(!queue_.empty() && queue_.front().stamp<cutoff) {
+      const int group=queue_.front().group;
+      if(group>=0&&group<3)++stale_by_group[group];
+      queue_.pop_front();++stale;
+    }
+  }
   std::size_t size() const { return queue_.size(); }
-  std::size_t late=0, overflow=0;
-  std::array<std::size_t,3> late_by_group{}, overflow_by_group{};
+  std::size_t late=0, overflow=0, stale=0;
+  std::array<std::size_t,3> late_by_group{}, overflow_by_group{}, stale_by_group{};
  private:
   void record_late(int group) {
     ++late; if(group>=0 && group<3)++late_by_group[group];

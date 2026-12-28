@@ -22,6 +22,7 @@
 #ifndef OV_MSCKF_VIOMANAGER_H
 #define OV_MSCKF_VIOMANAGER_H
 
+#include <array>
 #include <Eigen/StdVector>
 #include <algorithm>
 #include <atomic>
@@ -116,6 +117,13 @@ public:
     raviro_down_msckf_reserve = down_msckf_reserve;
   }
   const raviro_async::FusionCounters& get_raviro_fusion_counters() const { return raviro_counters; }
+
+  // P28-D: output-only active pointcloud/overlay reconstruction is
+  // unnecessary for the ROS odometry wrapper. Default remains upstream.
+  void set_raviro_active_visualization(bool enabled) { raviro_active_visualization = enabled; }
+  // Native stage times in ms: tracking, propagation, MSCKF, SLAM, init,
+  // cleanup/marginalization (including optional active visualization).
+  const std::array<double,6>& get_raviro_stage_ms() const { return raviro_stage_ms; }
 
   /// Accessor for current system parameters
   VioManagerOptions get_params() { return params; }
@@ -236,6 +244,8 @@ protected:
 
   // Timing statistic file and variables
   std::ofstream of_statistics;
+  bool raviro_active_visualization = true;
+  std::array<double,6> raviro_stage_ms{};
   boost::posix_time::ptime rT1, rT2, rT3, rT4, rT5, rT6, rT7;
 
   // Track how much distance we have traveled

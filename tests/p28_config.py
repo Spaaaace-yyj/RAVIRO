@@ -17,10 +17,20 @@ assert set(patched)=={
     'ov_msckf/src/update/UpdaterMSCKF.cpp','ov_msckf/src/update/UpdaterMSCKF.h',
     'ov_msckf/src/update/UpdaterSLAM.cpp','ov_msckf/src/update/UpdaterSLAM.h',
 }
+patched_d={}
+for line in (base/'P28D_PATCHED_BLOBS.txt').read_text().splitlines():
+    old,new,path=line.split('  ',2)
+    assert path not in patched_d and patched[path][1]==old,path
+    patched_d[path]=(old,new)
+assert set(patched_d)=={'ov_msckf/src/core/VioManager.cpp','ov_msckf/src/core/VioManager.h'}
 for line in (base/'UPSTREAM_BLOBS.txt').read_text().splitlines():
     expected,path=line.split('  ',1)
     if path in patched:
         old,new=patched[path]
+        assert old==expected,path
+        expected=new
+    if path in patched_d:
+        old,new=patched_d[path]
         assert old==expected,path
         expected=new
     data=(base/path).read_bytes()
@@ -55,4 +65,8 @@ assert type(bias['bias.startup_prior']) is bool and bias['bias.startup_prior']
 assert type(bias['bias.prior_search_sec']) is float and bias['bias.prior_search_sec']==8.
 assert type(tof['tof.extrinsic_confirmed']) is bool and not tof['tof.extrinsic_confirmed']
 print('P28 ROS parameter YAML enum types verified')
-print('P28 calibration, matched profiles and original upstream blobs + six explicit P28-A patches verified')
+rt=read(ROOT/'config/p28d_a7z_realtime.yaml')['raviro_openvins']['ros__parameters']
+assert rt['tof.mode']=='off' and type(rt['tof.mode']) is str
+assert rt['realtime.independent_fast'] is True and rt['realtime.active_visualization'] is False
+assert rt['realtime.camera_deadline_ms']>=rt['reorder_ms']+40
+print('P28 calibration, matched profiles, P28-A and chained P28-D vendor patches verified')

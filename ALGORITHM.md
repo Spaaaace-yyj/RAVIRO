@@ -1,5 +1,8 @@
 # RAVIRO v0.1 实现说明
 
+## P28-D：独立实时预测与有界调度
+仅后端线程写 native EKF/feature DB，向私有 15D IMU State/Propagator 值拷贝后验和完整 IMU marginal covariance，并统一 IMU clock；独立原始 IMU 流仅预测，不反馈。以 anchor age、raw IMU gap 和 bracketing 门控，不伪造时间戳。另分离 ROS IMU callback、共享图像生命周期，关闭可选输出重建而不改量测数学；显式 deadline 丢图/IMU 优先，保留计数及回退。KLT 与后端仍单 owner。见 [P28-D](docs/reviews/P28D_20261228.md)。
+
 ## P28-C：可诊断性和 ToF 粗外参
 保持 P28-B 先验、平面模型和原生数学，扩展诊断而不降低拒绝门限。用多姿态静止重力和 ToF 平面法向 Wahba 拟合旋转，cam2 光轴 0/90/180/270 候选及留一检验；粗平移由 cam2 光心加已测偏移。平移非标定，配置仍 observe。详见 [P28-C](docs/reviews/P28C_20261228.md)。
 

@@ -1,5 +1,8 @@
 # RAVIRO 交叉开发交接与 P2.3 实测复盘
 
+## 2026-12-28：P28-D A7Z 实时性
+P28-C 30/30Hz 驱动时输出年龄超过1s，15/10Hz 降至 fast P95 78ms（中位 IMU clock offset 定义）；不能只按输出 header hz 判断实时性。P28-D 独立预测/IMU callback、去除可选输出计算、图像共享和 deadline。先 ToF off 及 15/10 同负载，优化有效后再升频，并按分组耗时确定是否进一步分离 KLT。详见 [P28-D](reviews/P28D_20261228.md)。后续 ToF observe 必须先验证驱动、外参/时间和有效几何；独立 fast 与 fuse 暂不组合。
+
 ## 2026-12-28：P28-C A7Z 接入
 P28-B bias 未实际进入 EKF，6.97→7.27° 非有效先验消融。冻结 P28-B；诊断静止失败及 ToF 拟合/时钟，比较下视粗外参方向，台架 observe/fuse 逐步审核。下一步用 A7Z 实际输入录一个原始包和小输出包，同包对照。详见 [P28-C](reviews/P28C_20261228.md)。
 

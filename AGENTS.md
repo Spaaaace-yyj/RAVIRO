@@ -1,5 +1,8 @@
 # RAVIRO 协作开发规则（所有 AI/开发者）
 
+## P28-D 当前开发规则
+冻结 p28c-hardware-bringup@62847d74bf52c618fe59cc3d957db04272656137；独立 p28d-realtime。先读 [P28-D 实机复核/测试](docs/reviews/P28D_20261228.md)。独立 fast 仅值快照与原始 IMU，禁止跨线程访问 native EKF/活 DB，不改数学/标定；过期图像、预测抑制显式计数。ToF 暂 off；独立预测与 ToF fuse 组合未验收禁止开启。通过实机 A/B、同包精度和规划共载才考虑采用，保留历史分支。
+
 ## P28-C 当前开发规则
 冻结 p28b-bias-tof@aed76c91ec56d89a6857bce1d43a99e1c3d439fc。只增强诊断、粗外参验证和可选实机搜索配置；ToF 默认 off / observe，不伪造外参和时间戳。先读 [P28-C](docs/reviews/P28C_20261228.md)，按实际原包/台架测量审核，无验证不得用飞控。
 
