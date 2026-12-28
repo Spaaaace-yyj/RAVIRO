@@ -1,5 +1,9 @@
 # RAVIRO 协作开发规则（所有 AI/开发者）
 
+## P28-A 当前开发规则
+当前主候选 `p28a-async-multicamera` 从冻结 `p28-openvins@9deea1b0b8ab432484ba4e2253ec6e2cce21a0d6` 独立派生。保持双目默认、标定、原生数学及 GPLv3+ 许可，三目变更可消融。原始 upstream blobs 不重写；显式 patch 清单校验。必须按分相机实际接受量与同包闭合/延迟/CPU 证据验收，不用伪造路标或降低健康标准；缺原始输入或 ROS 依赖不得宣称真实修复。参阅 [P28-A](docs/reviews/P28A_20261228.md)。
+
+
 ## P28 当前开发规则
 
 独立分支 `p28-openvins` 基于 P27-C；保留 P26/P27，不改 main。用户明确 GPLv3，

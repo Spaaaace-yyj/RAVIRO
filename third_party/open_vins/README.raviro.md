@@ -3,7 +3,11 @@ Upstream: https://github.com/rpng/open_vins
 Pinned revision: 69488123ed9362dd44b6f28e7f4680abbff1442b
 License: GNU GPL v3 or later; see LICENSE and original code headers.
 The upstream estimator, feature tracker, initialization and simulation source files
-included here are unmodified, as are the two Euroc configuration templates.
+were imported unmodified in P28, as were the two Euroc configuration templates.
+P28-A patches exactly six imported files (VioManager and two updater .h/.cpp pairs)
+for mixed-camera lifecycle and diagnostics; the native equations remain unchanged.
+P28A_PATCHED_BLOBS.txt records the original and patched hashes;
+ov_msckf/src/core/RaviroAsyncCamera.h is a new RAVIRO GPLv3+ policy header.
 UPSTREAM_BLOBS.txt records the original Git blob hashes (verified at import).
 The rest of upstream (ROS wrappers, evaluation, datasets, docs) is not vendored.
 RAVIRO builds this source via cmake/openvins.cmake; ROS integration and calibration

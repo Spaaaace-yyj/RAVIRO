@@ -30,6 +30,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
+
+#include "RaviroAsyncCamera.h"
 
 #include "VioManagerOptions.h"
 
@@ -100,6 +103,19 @@ public:
 
   /// Timestamp that the system was initialized at
   double initialized_time() { return startup_time; }
+
+  // RAVIRO P28-A: opt-in for exactly the mixed front stereo + down mono rig.
+  // Must be set before feeding measurements; the configured total SLAM budget
+  // already includes the reserved down slots. Synchronous stereo uses upstream.
+  void set_raviro_async_policy(bool enabled, size_t down_slam_budget=10, size_t down_msckf_reserve=10) {
+    if (enabled && (params.state_options.num_cameras != 3 || !params.use_stereo ||
+                    down_slam_budget > static_cast<size_t>(params.state_options.max_slam_features)))
+      throw std::invalid_argument("invalid RAVIRO mixed-camera budgets");
+    raviro_async_enabled = enabled;
+    raviro_down_slam_budget = down_slam_budget;
+    raviro_down_msckf_reserve = down_msckf_reserve;
+  }
+  const raviro_async::FusionCounters& get_raviro_fusion_counters() const { return raviro_counters; }
 
   /// Accessor for current system parameters
   VioManagerOptions get_params() { return params; }
@@ -175,6 +191,13 @@ protected:
    * @param message Contains our timestamp, images, and camera ids
    */
   void retriangulate_active_tracks(const ov_core::CameraData &message);
+
+  // P28-A lifetime metadata is bounded by the native clone window. It is not
+  // a second state and does not participate in propagation or covariance.
+  bool raviro_async_enabled = false;
+  size_t raviro_down_slam_budget = 10, raviro_down_msckf_reserve = 10;
+  raviro_async::CloneCameraHistory raviro_clone_history;
+  raviro_async::FusionCounters raviro_counters;
 
   /// Manager parameters
   VioManagerOptions params;

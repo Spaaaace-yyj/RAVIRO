@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <deque>
@@ -25,17 +26,21 @@ template<class T> class CameraQueue {
   }
   bool push(double stamp, int group, T value) {
     if (!std::isfinite(stamp) || stamp < last_ ||
-        (stamp == last_ && group <= last_group_)) { ++late; return false; }
+        (stamp == last_ && group <= last_group_)) { record_late(group); return false; }
     if (std::any_of(queue_.begin(), queue_.end(), [&](const auto &e) {
         return e.stamp == stamp && e.group == group;
-    })) { ++late; return false; }
+    })) { record_late(group); return false; }
     Entry entry{stamp, group, std::move(value)};
     auto compare=[](const Entry &a, const Entry &b) {
       return a.stamp < b.stamp || (a.stamp == b.stamp && a.group < b.group);
     };
     queue_.insert(std::upper_bound(queue_.begin(), queue_.end(), entry, compare),
                   std::move(entry));
-    if (queue_.size() > limit_) { queue_.pop_front(); ++overflow; }
+    if (queue_.size() > limit_) {
+      const int victim=queue_.front().group;
+      if(victim>=0 && victim<3) ++overflow_by_group[victim];
+      queue_.pop_front(); ++overflow;
+    }
     return true;
   }
   bool ready(double imu_cam_clock) const {
@@ -49,7 +54,11 @@ template<class T> class CameraQueue {
   }
   std::size_t size() const { return queue_.size(); }
   std::size_t late=0, overflow=0;
+  std::array<std::size_t,3> late_by_group{}, overflow_by_group{};
  private:
+  void record_late(int group) {
+    ++late; if(group>=0 && group<3)++late_by_group[group];
+  }
   double delay_, last_=-std::numeric_limits<double>::infinity();
   int last_group_=-1;
   std::size_t limit_;

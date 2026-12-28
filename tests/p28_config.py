@@ -7,8 +7,22 @@ from export_openvins_config import read
 from export_p28_openvins_config import generate
 
 base=ROOT/'third_party/open_vins'
+patched={}
+for line in (base/'P28A_PATCHED_BLOBS.txt').read_text().splitlines():
+    old,new,path=line.split('  ',2)
+    assert path not in patched,path
+    patched[path]=(old,new)
+assert set(patched)=={
+    'ov_msckf/src/core/VioManager.cpp','ov_msckf/src/core/VioManager.h',
+    'ov_msckf/src/update/UpdaterMSCKF.cpp','ov_msckf/src/update/UpdaterMSCKF.h',
+    'ov_msckf/src/update/UpdaterSLAM.cpp','ov_msckf/src/update/UpdaterSLAM.h',
+}
 for line in (base/'UPSTREAM_BLOBS.txt').read_text().splitlines():
     expected,path=line.split('  ',1)
+    if path in patched:
+        old,new=patched[path]
+        assert old==expected,path
+        expected=new
     data=(base/path).read_bytes()
     assert hashlib.sha1(f'blob {len(data)}\0'.encode()+data).hexdigest()==expected,path
 with tempfile.TemporaryDirectory() as t:
@@ -29,4 +43,4 @@ with tempfile.TemporaryDirectory() as t:
     assert b['cam2']['cam_overlaps']==[]
     assert stereo['num_pts']//2==three['num_pts']//3
     assert stereo['init_max_features']//2==three['init_max_features']//3
-print('P28 calibration, matched profiles and original upstream blobs verified')
+print('P28 calibration, matched profiles and original upstream blobs + six explicit P28-A patches verified')

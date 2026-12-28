@@ -1,5 +1,9 @@
 # 验证记录
 
+## P28-A 验证（2026-12-28）
+[P28-A 实测父版本基线、启动和验收](docs/reviews/P28A_20261228.md)。纯 C++ p28a_mixed_camera_policy（模拟 30Hz jitter：1500/3000→3000/3000）、p28_async_camera_queue、p28_config_and_vendor_contract 本地通过。新增 native mixed projection / outage 测试尚未运行（环境缺原生依赖）；不得把策略测试当真实精度、ROS 编译或 A7Z 性能。用固定旧包和两组新纹理/运动包交叉比较。
+
+
 ## P28 验收
 
 `python3 tests/p28_config.py` 与 `p28_async_camera_queue` 已通过。

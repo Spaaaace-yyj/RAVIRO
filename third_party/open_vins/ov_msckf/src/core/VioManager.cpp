@@ -341,6 +341,9 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     propagator->propagate_and_clone(state, message.timestamp);
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
+  if (raviro_async_enabled && state->_timestamp == message.timestamp &&
+      state->_clones_IMU.count(message.timestamp))
+    raviro_clone_history.observe(message.timestamp, message.sensor_ids, state->margtimestep());
 
   // If we have not reached max clones, we should just return...
   // This isn't super ideal, but it keeps the logic after this easier...
@@ -369,7 +372,10 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   feats_lost = trackFEATS->get_feature_database()->features_not_containing_newer(state->_timestamp, false, true);
 
   // Don't need to get the oldest features until we reach our max number of clones
-  if ((int)state->_clones_IMU.size() > state->_options.max_clone_size || (int)state->_clones_IMU.size() > 5) {
+  // P28-A: in mixed mode retire marginal tracks only when a clone REALLY
+  // needs eviction. The synchronous/native path retains its original condition.
+  if ((int)state->_clones_IMU.size() > state->_options.max_clone_size ||
+      (!raviro_async_enabled && (int)state->_clones_IMU.size() > 5)) {
     feats_marg = trackFEATS->get_feature_database()->features_containing(state->margtimestep(), false, true);
     if (trackARUCO != nullptr && message.timestamp - startup_time >= params.dt_slam_delay) {
       feats_slam = trackARUCO->get_feature_database()->features_containing(state->margtimestep(), false, true);
@@ -395,6 +401,14 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     }
   }
 
+  // A state landmark is updated only through SLAM. Do not let an asynchronous
+  // marginal/lost event also consume its pixels through MSCKF.
+  if (raviro_async_enabled) {
+    auto existing = [&](const std::shared_ptr<Feature>& f) { return state->_features_SLAM.count(f->featid) != 0; };
+    feats_lost.erase(std::remove_if(feats_lost.begin(), feats_lost.end(), existing), feats_lost.end());
+    feats_marg.erase(std::remove_if(feats_marg.begin(), feats_marg.end(), existing), feats_marg.end());
+  }
+
   // We also need to make sure that the max tracks does not contain any lost features
   // This could happen if the feature was lost in the last frame, but has a measurement at the marg timestep
   it1 = feats_lost.begin();
@@ -410,13 +424,21 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // Find tracks that have reached max length, these can be made into SLAM features
   std::vector<std::shared_ptr<Feature>> feats_maxtracks;
   auto it2 = feats_marg.begin();
+  const double raviro_oldest = raviro_async_enabled ? state->margtimestep() : 0.;
   while (it2 != feats_marg.end()) {
     // See if any of our camera's reached max track
     bool reached_max = false;
-    for (const auto &cams : (*it2)->timestamps) {
-      if ((int)cams.second.size() > state->_options.max_clone_size) {
-        reached_max = true;
-        break;
+    if (raviro_async_enabled) {
+      // The original per-camera > total-clones test is unreachable in most
+      // interleaved windows. Require real observations across each camera's
+      // own epochs, with recent support and temporal baseline instead.
+      reached_max = raviro_clone_history.eligible((*it2)->timestamps, raviro_oldest);
+    } else {
+      for (const auto &cams : (*it2)->timestamps) {
+        if ((int)cams.second.size() > state->_options.max_clone_size) {
+          reached_max = true;
+          break;
+        }
       }
     }
     // If max track, then add it to our possible slam feature list
@@ -427,6 +449,9 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
       it2++;
     }
   }
+
+  for (const auto& f : feats_maxtracks)
+    raviro_async::count(f->timestamps, raviro_counters.promotion_candidates);
 
   // Count how many aruco tags we have in our state
   int curr_aruco_tags = 0;
@@ -443,12 +468,38 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
       (int)state->_features_SLAM.size() < state->_options.max_slam_features + curr_aruco_tags) {
     // Get the total amount to add, then the max amount that we can add given our marginalize feature array
     int amount_to_add = (state->_options.max_slam_features + curr_aruco_tags) - (int)state->_features_SLAM.size();
-    int valid_amount = (amount_to_add > (int)feats_maxtracks.size()) ? (int)feats_maxtracks.size() : amount_to_add;
-    // If we have at least 1 that we can add, lets add it!
-    // Note: we remove them from the feat_marg array since we don't want to reuse information...
-    if (valid_amount > 0) {
-      feats_slam.insert(feats_slam.end(), feats_maxtracks.end() - valid_amount, feats_maxtracks.end());
-      feats_maxtracks.erase(feats_maxtracks.end() - valid_amount, feats_maxtracks.end());
+    if (!raviro_async_enabled) {
+      int valid_amount = (amount_to_add > (int)feats_maxtracks.size()) ? (int)feats_maxtracks.size() : amount_to_add;
+      // Note: remove selected tracks so MSCKF cannot consume the same pixels.
+      if (valid_amount > 0) {
+        feats_slam.insert(feats_slam.end(), feats_maxtracks.end() - valid_amount, feats_maxtracks.end());
+        feats_maxtracks.erase(feats_maxtracks.end() - valid_amount, feats_maxtracks.end());
+      }
+    } else {
+      // Reserve independent landmark capacity for front and down. With the
+      // P28-A ROS profile these are 50 and 10; blank down imagery never takes
+      // any of the front's original 50 slots. Keep total bounded.
+      size_t used[2] = {0, 0};
+      for (const auto& l : state->_features_SLAM) {
+        if ((int)l.first <= 4 * state->_options.max_aruco_features) continue;
+        ++used[l.second->_unique_camera_id == 2 ? 1 : 0];
+      }
+      const size_t caps[2] = {static_cast<size_t>(state->_options.max_slam_features) - raviro_down_slam_budget,
+                              raviro_down_slam_budget};
+      auto nobs = [](const std::shared_ptr<Feature>& f) {
+        size_t n=0; for(const auto& c:f->timestamps)n+=c.second.size(); return n;
+      };
+      std::sort(feats_maxtracks.begin(), feats_maxtracks.end(), [&](const auto& a,const auto& b) {
+        return nobs(a)==nobs(b)?a->featid<b->featid:nobs(a)>nobs(b);
+      });
+      std::vector<std::shared_ptr<Feature>> not_promoted;
+      for(const auto& f:feats_maxtracks) {
+        const size_t group=raviro_async::down_only(f->timestamps)?1:0;
+        if(amount_to_add>0 && used[group]<caps[group]) {
+          feats_slam.push_back(f); ++used[group]; --amount_to_add;
+        } else not_promoted.push_back(f);
+      }
+      feats_maxtracks.swap(not_promoted);
     }
   }
 
@@ -520,9 +571,23 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // Pass them to our MSCKF updater
   // NOTE: if we have more then the max, we select the "best" ones (i.e. max tracks) for this update
   // NOTE: this should only really be used if you want to track a lot of features, or have limited computational resources
-  if ((int)featsup_MSCKF.size() > state->_options.max_msckf_in_update)
-    featsup_MSCKF.erase(featsup_MSCKF.begin(), featsup_MSCKF.end() - state->_options.max_msckf_in_update);
-  updaterMSCKF->update(state, featsup_MSCKF);
+  if ((int)featsup_MSCKF.size() > state->_options.max_msckf_in_update) {
+    if (!raviro_async_enabled) {
+      featsup_MSCKF.erase(featsup_MSCKF.begin(), featsup_MSCKF.end() - state->_options.max_msckf_in_update);
+    } else {
+      const auto indices=raviro_async::balanced_indices(featsup_MSCKF.size(),
+        static_cast<size_t>(state->_options.max_msckf_in_update), raviro_down_msckf_reserve,
+        [&](size_t i) {return raviro_async::down_only(featsup_MSCKF[i]->timestamps);});
+      std::vector<std::shared_ptr<Feature>> selected;
+      selected.reserve(indices.size());
+      for(size_t i:indices)selected.push_back(featsup_MSCKF[i]);
+      featsup_MSCKF.swap(selected);
+    }
+  }
+  for(const auto& f:featsup_MSCKF)raviro_async::count(f->timestamps,raviro_counters.msckf_attempted);
+  if(updaterMSCKF->update(state, featsup_MSCKF))
+    for(const auto& f:featsup_MSCKF)
+      raviro_async::count(f->timestamps,raviro_counters.msckf_accepted,&raviro_counters.msckf_pixels);
   propagator->invalidate_cache();
   rT4 = boost::posix_time::microsec_clock::local_time();
 
@@ -538,13 +603,22 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     feats_slam_UPDATE.erase(feats_slam_UPDATE.begin(),
                             feats_slam_UPDATE.begin() + std::min(state->_options.max_slam_in_update, (int)feats_slam_UPDATE.size()));
     // Do the update
-    updaterSLAM->update(state, featsup_TEMP);
+    for(const auto& f:featsup_TEMP)raviro_async::count(f->timestamps,raviro_counters.slam_attempted);
+    if(updaterSLAM->update(state, featsup_TEMP))
+      for(const auto& f:featsup_TEMP)
+        raviro_async::count(f->timestamps,raviro_counters.slam_accepted,&raviro_counters.slam_pixels);
     feats_slam_UPDATE_TEMP.insert(feats_slam_UPDATE_TEMP.end(), featsup_TEMP.begin(), featsup_TEMP.end());
     propagator->invalidate_cache();
   }
   feats_slam_UPDATE = feats_slam_UPDATE_TEMP;
   rT5 = boost::posix_time::microsec_clock::local_time();
+  for(const auto& f:feats_slam_DELAYED)raviro_async::count(f->timestamps,raviro_counters.init_attempted);
   updaterSLAM->delayed_init(state, feats_slam_DELAYED);
+  // Upstream delayed_init erases all failed tracks; count only actual
+  // inserted landmarks, while the accepted feature still owns its pixels.
+  for(const auto& f:feats_slam_DELAYED)
+    if(state->_features_SLAM.count(f->featid))
+      raviro_async::count(f->timestamps,raviro_counters.init_accepted,&raviro_counters.init_pixels);
   rT6 = boost::posix_time::microsec_clock::local_time();
 
   //===================================================================================

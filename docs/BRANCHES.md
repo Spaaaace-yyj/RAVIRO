@@ -1,4 +1,4 @@
-# 分支/候选索引（2026-12-27）
+# 分支/候选索引（2026-12-28）
 
 当前主设计及合并复核：ChatGPT；实物测试及最终仓库决策：杨昱杰。任何候选均以固定 SHA 和同输入证据审查，不根据 AI 名称自动采用。不删除历史分支、不强推、不合并 main。真实录包、特征记录、完整时序不提交公开仓库。
 
@@ -15,9 +15,10 @@
 | `p27a-fixed-lag` | P27-A 冻结父分支 `e3a99d8d27ec3533ff4ccda439d6943032b35ebd`；P26-U 线上行为保持，另加离线滑窗 | 实测累计 yaw 退化；不用于飞行 |
 | `p27b-independent-frontend` | 冻结 `dab249192472a1552afc11753eaeb3248973feaf`，独立 native/rectified 视觉前端 | Native 同包有首圈改善、累计未达标；保留 |
 | `p27c-observability` | **当前 ChatGPT 候选**，静止可观性消融与预算等价提速 | 离线实验，不用于飞行 |
-| `p28-openvins` | **当前独立迁移候选**，复制上游 GPLv3+ 核心，双目/下视 A/B | 待 ROS 编译与真实包验收 |
+| `p28-openvins` | 冻结 `9deea1b0b8ab432484ba4e2253ec6e2cce21a0d6`，P28 双目与原生一致性已实测 | 保留作为对照 |
+| `p28a-async-multicamera` | **当前候选**：混合 camera-local 路标、分组预算、调度与真实融合计数 | 待原生测试、真实 A/B、A7Z 共载 |
 | 将来 `deepseek/p27-<topic>` | 额外候选，父 SHA 必须用户确认 | 审查后按证据选择 |
 
-当前入口：[P28 迁移/测试](reviews/P28_20261227.md)、[P27-C 复核报告](reviews/P27C_20261227.md)、[P27-B 复核报告与启动](reviews/P27B_20261227.md)、[P27-A 历史](reviews/P27A_20261226.md)、[交接](DEVELOPMENT_HANDOFF.md)、[ToF 后续](TOF_HANDOFF.md)。
+当前入口：[P28-A](reviews/P28A_20261228.md)、[P28 迁移/测试](reviews/P28_20261227.md)、[P27-C 复核报告](reviews/P27C_20261227.md)、[P27-B 复核报告与启动](reviews/P27B_20261227.md)、[P27-A 历史](reviews/P27A_20261226.md)、[交接](DEVELOPMENT_HANDOFF.md)、[ToF 后续](TOF_HANDOFF.md)。
 
 下一阶段不要按分支名字简单合并；P27-A 与滤波器输出为相互独立的估计；若图优化更优才讨论在线改造。DeepSeek 如需 ToF 并行开发，先做原始量测接口/标定与观测模型，无真实数据不编造标定，不解开现有 filter 的 batch gauge/ToF 互斥。保留可审查 commit 和全部失败记录。

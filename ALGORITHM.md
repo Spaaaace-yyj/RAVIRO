@@ -1,5 +1,9 @@
 # RAVIRO v0.1 实现说明
 
+## P28-A 异步多相机修正
+原生 P28 三目因交错 clone 的全局长度判断不能充分晋升路标。P28-A 仅三目默认按各相机实际观测覆盖和时间基线晋升、在真实 marginalization 时退役，已有 SLAM 路标不重复进 MSCKF；延迟初始化和原生 FEJ/EKF 数学不变。前视路标原容量 50、下视额外 10，MSCKF 总预算 40、下视机会 10 可回流。下视独立抖动容忍相位门限及 70 ms 重排。无健康保证，定量诊断与消融见 [P28-A](docs/reviews/P28A_20261228.md)。
+
+
 ## P28：OpenVINS 原生核心
 
 独立 P28 估计器直接使用 pinned OpenVINS `VioManager`，不再重写这一套数学。

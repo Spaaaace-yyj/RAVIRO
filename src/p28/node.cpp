@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// RAVIRO ROS 2 transport for the unmodified, vendored OpenVINS estimator.
+// RAVIRO ROS 2 transport for OpenVINS with opt-in P28-A mixed-camera policy.
 // See third_party/open_vins/LICENSE for the upstream implementation.
 #include "camera_queue.h"
+#include "rate_gate.h"
 #include "core/VioManager.h"
 #include "core/VioManagerOptions.h"
 #include "feat/Feature.h"
@@ -9,6 +10,7 @@
 #include "state/Propagator.h"
 #include "state/State.h"
 #include "state/StateHelper.h"
+#include "types/Landmark.h"
 #include "track/TrackBase.h"
 #include "utils/print.h"
 #include "utils/sensor_data.h"
@@ -80,7 +82,24 @@ class Node final:public rclcpp::Node {
     options_.use_multi_threading_subs=false;
     options_.use_multi_threading_pubs=false;
     common_=options_.calib_camimu_dt;
-    const auto reorder=declare_parameter<double>("reorder_ms",ncam_==3?25.:0.);
+    async_landmarks_=declare_parameter<bool>("async_landmarks",ncam_==3);
+    const auto requested_down_budget=declare_parameter<int>("down_slam_budget",10);
+    const auto down_msckf_reserve=declare_parameter<int>("down_msckf_reserve",10);
+    if ((async_landmarks_&&ncam_!=3)||requested_down_budget<0||requested_down_budget>30||
+        down_msckf_reserve<0||down_msckf_reserve>40||
+        options_.state_options.max_slam_features<0||options_.state_options.max_msckf_in_update<0)
+      throw std::runtime_error("invalid P28-A mixed camera policy");
+    // YAML max_slam remains the native front budget; add only reserved down
+    // capacity in async mode. A max_slam=0 configuration still disables SLAM.
+    const int effective_down_budget=async_landmarks_&&options_.state_options.max_slam_features>0?requested_down_budget:0;
+    options_.state_options.max_slam_features+=effective_down_budget;
+    const auto phase=declare_parameter<bool>("down_phase_gate",ncam_==3);
+    const auto down_hz=declare_parameter<double>("down_rate_hz",options_.track_frequency);
+    const auto jitter_ms=declare_parameter<double>("down_jitter_ms",3.);
+    if(phase&&ncam_==3)down_rate_=std::make_unique<RateGate>(down_hz,jitter_ms*1e-3);
+    const auto reorder=declare_parameter<double>("reorder_ms",ncam_==3?70.:0.);
+    if(!std::isfinite(reorder)||reorder<0.||reorder>150.)
+      throw std::runtime_error("reorder_ms must be in [0,150]");
     const auto max_queue=declare_parameter<int>("camera_queue_limit",64);
     if (max_queue<1 || max_queue>512)throw std::runtime_error("invalid camera_queue_limit");
     queue_=std::make_unique<Queue>(reorder*1e-3,static_cast<size_t>(max_queue));
@@ -107,6 +126,8 @@ class Node final:public rclcpp::Node {
        std::abs(offset_[0]-common_)>1e-8||std::abs(offset_[1]-common_)>1e-4)
       throw std::runtime_error("invalid OpenVINS config/shared stereo clock");
     app_=std::make_unique<ObservableVio>(options_);
+    app_->set_raviro_async_policy(async_landmarks_,static_cast<size_t>(effective_down_budget),
+                                  static_cast<size_t>(down_msckf_reserve));
     odom_=create_publisher<Odom>("/raviro/odometry",10);
     fast_=create_publisher<Odom>("/raviro/imu_propagate",10);
     diagnostics_=create_publisher<std_msgs::msg::String>("/raviro/p28_diagnostics",10);
@@ -123,8 +144,9 @@ class Node final:public rclcpp::Node {
     if(ncam_==3)
       down_=create_subscription<Image>(topics_[2],rclcpp::SensorDataQoS(),
         [this](Image::ConstSharedPtr m){receive_camera(2,m,nullptr);});
-    RCLCPP_INFO(get_logger(),"P28 OpenVINS %s; common shift %.9f, down shift %.9f, reorder %.1f ms; IMU pose, NOT flight validated",
-      ncam_==2?"stereo":"stereo+down", common_,offset_[2],reorder);
+    RCLCPP_INFO(get_logger(),"P28-A OpenVINS %s; common shift %.9f, down shift %.9f, reorder %.1f ms; async landmarks=%d front SLAM=%d down SLAM=%d; IMU pose, NOT flight validated",
+      ncam_==2?"stereo":"stereo+down", common_,offset_[2],reorder,int(async_landmarks_),
+      options_.state_options.max_slam_features-effective_down_budget,effective_down_budget);
     worker_=std::thread(&Node::work,this);
   }
   ~Node() override {
@@ -154,8 +176,15 @@ class Node final:public rclcpp::Node {
   void receive_stereo(const Image::ConstSharedPtr& a,const Image::ConstSharedPtr& b) {receive_camera(0,a,b);}
   void receive_camera(int group,const Image::ConstSharedPtr& a,const Image::ConstSharedPtr& b) {
     const double raw=seconds(a->header.stamp);
-    if(raw<last_camera_input_[group]+1./options_.track_frequency) {++rate_drop_[group];return;}
-    last_camera_input_[group]=raw; // upstream throttles on native header before decoding
+    ++received_[group];
+    // Preserve exact native front throttle (and P28 ablation). Only down
+    // uses the independent phase-locked gate, robust to timestamp jitter.
+    if(group==2 && down_rate_) {
+      if(!down_rate_->accept(raw)) {++rate_drop_[group];return;}
+    } else {
+      if(raw<last_camera_input_[group]+1./options_.track_frequency) {++rate_drop_[group];return;}
+      last_camera_input_[group]=raw;
+    }
     ov_core::CameraData d;
     d.timestamp=group==0?raw:Queue::retime(raw,offset_[2],common_);
     try {
@@ -175,7 +204,13 @@ class Node final:public rclcpp::Node {
     {
       std::lock_guard<std::mutex> l(mtx_);
       if(stop_||failed_)return;
+      if(std::isfinite(last_imu_input_)) {
+        const double lag_ms=(last_imu_input_-(d.timestamp+common_))*1e3;
+        arrival_lag_last_[group]=lag_ms;
+        arrival_lag_max_[group]=std::max(arrival_lag_max_[group],lag_ms);
+      }
       queue_->push(d.timestamp,group,std::move(d));
+      queue_max_=std::max(queue_max_,queue_->size());
     }
     cv_.notify_one();
   }
@@ -272,19 +307,49 @@ class Node final:public rclcpp::Node {
   void publish_diagnostics() {
     last_diag_=last_imu_;
     std::ostringstream s;
+    const auto st=app_->get_state();
+    const auto& fc=app_->get_raviro_fusion_counters();
+    ov_msckf::raviro_async::Counts active{};
+    for(const auto& l:st->_features_SLAM)
+      if(l.second->_unique_camera_id>=0&&l.second->_unique_camera_id<3)
+        ++active[l.second->_unique_camera_id==2?1:0];
+    auto pair=[&](const char* label,const ov_msckf::raviro_async::Counts& v) {
+      s<<" "<<label<<"="<<v[0]<<","<<v[1];
+    };
     s<<std::fixed<<std::setprecision(3)<<"initialized="<<app_->initialized()
+      <<" async_landmarks="<<int(async_landmarks_)
+      <<" down_phase_gate="<<int(bool(down_rate_))
       <<" stereo_processed="<<processed_[0]<<" down_processed="<<processed_[2]
       <<" tracks_remaining="<<track_counts_[0]<<","<<track_counts_[1]<<","<<track_counts_[2]
       <<" native_msckf_points="<<app_->get_good_features_MSCKF().size()
       <<" slam_points="<<app_->get_features_SLAM().size()
       <<" cam_ms="<<last_camera_ms_<<" cam_max_ms="<<max_camera_ms_
-      <<" unbracketed="<<unbracketed_;
+      <<" unbracketed="<<unbracketed_
+      <<" clones="<<st->_clones_IMU.size();
+    if(!st->_clones_IMU.empty())
+      s<<" clone_span_ms="<<(st->_clones_IMU.rbegin()->first-st->_clones_IMU.begin()->first)*1e3;
+    const Eigen::Vector3d bg=st->_imu->bias_g(),ba=st->_imu->bias_a();
+    s<<std::setprecision(6)<<" bg="<<bg.x()<<","<<bg.y()<<","<<bg.z()
+      <<" ba="<<ba.x()<<","<<ba.y()<<","<<ba.z()<<std::setprecision(3);
+    pair("promotion_candidates",fc.promotion_candidates);
+    pair("msckf_attempted",fc.msckf_attempted);pair("msckf_accepted",fc.msckf_accepted);
+    pair("msckf_pixels",fc.msckf_pixels);
+    pair("slam_attempted",fc.slam_attempted);pair("slam_accepted",fc.slam_accepted);
+    pair("slam_pixels",fc.slam_pixels);
+    pair("slam_init_attempted",fc.init_attempted);pair("slam_init_accepted",fc.init_accepted);
+    pair("slam_init_pixels",fc.init_pixels);pair("slam_active",active);
     {
       std::lock_guard<std::mutex> l(mtx_);
       s<<" cam_queue="<<queue_->size()<<" imu_queue="<<imus_.size()
-        <<" late="<<queue_->late<<" overflow="<<queue_->overflow<<" imu_reject="<<imu_reject_;
+        <<" late="<<queue_->late<<" overflow="<<queue_->overflow<<" imu_reject="<<imu_reject_
+        <<" late_by_group="<<queue_->late_by_group[0]<<","<<queue_->late_by_group[2]
+        <<" overflow_by_group="<<queue_->overflow_by_group[0]<<","<<queue_->overflow_by_group[2]
+        <<" cam_queue_max="<<queue_max_
+        <<" arrival_lag_ms="<<arrival_lag_last_[0]<<","<<arrival_lag_last_[2]
+        <<" arrival_lag_max_ms="<<arrival_lag_max_[0]<<","<<arrival_lag_max_[2];
     }
-    s<<" dropped_rate="<<rate_drop_[0].load()<<","<<rate_drop_[2].load()<<" bad_image="<<bad_image_[0].load()<<","<<bad_image_[2].load();
+    s<<" received="<<received_[0].load()<<","<<received_[2].load()
+      <<" dropped_rate="<<rate_drop_[0].load()<<","<<rate_drop_[2].load()<<" bad_image="<<bad_image_[0].load()<<","<<bad_image_[2].load();
     std_msgs::msg::String m;m.data=s.str();diagnostics_->publish(m);
     RCLCPP_INFO(get_logger(),"%s",m.data.c_str());
   }
@@ -293,7 +358,8 @@ class Node final:public rclcpp::Node {
   std::unique_ptr<Queue> queue_;
   int ncam_=0,imu_limit_=2048;
   double common_=0.,fast_hz_=120.;
-  bool debug_=false,stop_=false;
+  bool debug_=false,stop_=false,async_landmarks_=false;
+  std::unique_ptr<RateGate> down_rate_;
   std::atomic<bool> failed_{false};
   std::array<std::string,3> topics_;
   std::array<double,3> offset_{};
@@ -302,9 +368,10 @@ class Node final:public rclcpp::Node {
   std::array<double,3> last_camera_input_{neg_inf_,neg_inf_,neg_inf_};
   double last_imu_input_=neg_inf_,last_imu_=neg_inf_,first_imu_=neg_inf_,
     last_diag_=neg_inf_,last_backend_=neg_inf_,last_fast_=neg_inf_;
-  std::array<std::atomic<size_t>,3> rate_drop_{},bad_image_{};
+  std::array<std::atomic<size_t>,3> received_{},rate_drop_{},bad_image_{};
   std::array<size_t,3> processed_{},track_counts_{};
-  size_t imu_reject_=0,unbracketed_=0;
+  size_t imu_reject_=0,unbracketed_=0,queue_max_=0;
+  std::array<double,3> arrival_lag_last_{},arrival_lag_max_{};
   double last_camera_ms_=0.,max_camera_ms_=0.;
   std::mutex mtx_;std::condition_variable cv_;std::deque<ov_core::ImuData> imus_;std::thread worker_;
   rclcpp::Subscription<Imu>::SharedPtr imu_sub_;
