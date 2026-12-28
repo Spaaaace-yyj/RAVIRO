@@ -1,5 +1,9 @@
 # TOFSense-M 实物标定和接入（P28-B）
 
+## P28-C 简化旋转验证（ToF 紧邻下视相机）
+用户说明 ToF 与 cam2 邻装且光轴接近。+180° 与 -180° 是同一旋转，0° 与 180° 必须实测区分。先在 observe 模式录水平、±roll、±pitch、组合倾斜静态小包（≥6 姿态），建立 CSV bag,start_s,end_s；无需量高度，用 python3 tools/check_tof_mount.py manifest.csv --out /tmp/tof_mount.yaml 自动比较四种光轴自转与重力法线、拟合旋转，若能尺测 ToF 相对 cam2 光心偏移则追加 --offset-imu-mm DX DY DZ（IMU 轴）。输出仍是 observe/unconfirmed。完整实物标定仍推荐下方方法。操作和验收见 [P28-C](reviews/P28C_20261228.md)。
+
+
 驱动：[RM_flying_robot_control/src/tofsense_m_driver](https://github.com/Spaaaace-yyj/RM_flying_robot_control/tree/main/src/tofsense_m_driver)。订阅其 `/tofsense_m/depth_image`（sensor_msgs/Image，32FC1，米，4×4/8×8，invalid=NaN）；原始 `/tofsense_m/frame` 保留 zone status/strength 及 system_time_ms，便于后续评估。驱动 header 是接收时刻而非已标定曝光时刻。Nooploop 官方 TOFSense-M 手册给出 H/V 45°、对角 65°、4×4/8×8；未明确 dis 是径向还是轴向。参考同类 ST VL53L5CX 的垂直距离定义和用户实测，默认 axial，非厂商确证。务必实物检查。
 
 ## 第一步：核对距离和像素几何

@@ -55,9 +55,10 @@ def read_bag(path):
     t0=imu[0,0];imu[:,0]-=t0;planes[:,0]-=t0
     return imu,planes
 
-def sample_window(imu,planes,lo,hi,h):
-    if not (hi-lo>=1.0 and h>0.):
-        raise ValueError("each window must last >=1 s and have positive measured height")
+def sample_normal_window(imu,planes,lo,hi):
+    """Static normals and perpendicular distance; no measured IMU height needed."""
+    if not (np.isfinite(lo) and np.isfinite(hi) and hi-lo>=1.0):
+        raise ValueError("each window must last >=1 s")
     w=imu[(imu[:,0]>=lo)&(imu[:,0]<=hi)]
     p=planes[(planes[:,0]>=lo)&(planes[:,0]<=hi)]
     if len(w)<50 or len(p)<8:raise ValueError("insufficient stable IMU/ToF samples in window")
@@ -67,11 +68,19 @@ def sample_window(imu,planes,lo,hi,h):
     if np.linalg.norm(w[:,1:4],axis=1).max()>.18 or np.sqrt(np.mean(np.sum((w[:,4:7]-ga)**2,axis=1)))>.3:
         raise ValueError("motion in static calibration window")
     ni=-ga/np.linalg.norm(ga) # downward; plane normal facing floor
-    nt=p[:,1:4].mean(axis=0);nt/=np.linalg.norm(nt)
+    nt=p[:,1:4].mean(axis=0)
+    if np.linalg.norm(nt)<.9:raise ValueError("invalid plane normals")
+    nt/=np.linalg.norm(nt)
     angles=np.rad2deg(np.arccos(np.clip(p[:,1:4]@nt,-1,1)))
     if np.quantile(angles,.95)>3.0 or np.std(p[:,4])>.025:
         raise ValueError("unstable fitted plane")
-    return ni,nt,h,float(np.median(p[:,4]))
+    return ni,nt,float(np.median(p[:,4]))
+
+def sample_window(imu,planes,lo,hi,h):
+    if not (np.isfinite(h) and h>0.):
+        raise ValueError("positive measured IMU height required")
+    ni,nt,d=sample_normal_window(imu,planes,lo,hi)
+    return ni,nt,h,d
 
 def solve(samples):
     if len(samples)<6:raise ValueError("need at least six independently tilted measured poses")

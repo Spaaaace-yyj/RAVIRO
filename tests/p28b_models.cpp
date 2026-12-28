@@ -99,5 +99,15 @@ int main(){
   check(StartupBias::independent(*b,124.,2.),"disjoint prior rejected");
   check(!StartupBias::independent(*b,200.,2.),"stale prior permitted");
   StartupBias prior;check((prior.aged_variance(*b,124.,.00002).array()>b->variance.array()).all(),"age variance");
+  // Instrumentation: no relaxation of static gates, explicit failure reasons.
+  StartupBias moving;StartupBias sparse;StartupBias missing;
+  for(int i=0;i<900;++i){
+    double t=100.+.005*i;
+    for(auto* f:{&moving,&sparse,&missing})f->imu(t,Eigen::Vector3d::Zero(),Eigen::Vector3d(0,0,9.81));
+    if(i%6==0){moving.front(t,pixels(.2*i/6.),9.81);sparse.front(t,StereoPixels{},9.81);}
+  }
+  check(moving.evidence().pixel_reject>0&&!moving.prior()&&moving.finished(),"pixel reject counters");
+  check(sparse.evidence().track_reject>0&&!sparse.prior(),"track reject counters");
+  check(missing.finished()&&!missing.prior()&&missing.evidence().stereo_frames==0,"no frames expired");
   std::cout<<"P28-B ToF axial/radial, plane/outlier/queue/gauge/JPL and independent startup bias passed\n";
 }

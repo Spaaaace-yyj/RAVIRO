@@ -1,0 +1,12 @@
+raviro_openvins:
+  ros__parameters:
+    # Dedicated live bench test. No change to evidence gates/native estimator.
+    # Start drivers and node; hold the unit truly still for >= 8 seconds
+    # before gentle motion for native initialization. Prior may still be
+    # declined (e.g. independent init window overlap).
+    bias.startup_prior: true
+    bias.prior_window_sec: 0.9
+    bias.prior_search_sec: 8.0
+    bias.prior_sigma_rad_s: 0.0007
+    bias.prior_age_rw: 0.00015
+    tof.mode: off

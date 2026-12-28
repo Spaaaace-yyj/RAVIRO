@@ -17,7 +17,8 @@
 | `p27c-observability` | **当前 ChatGPT 候选**，静止可观性消融与预算等价提速 | 离线实验，不用于飞行 |
 | `p28-openvins` | 冻结 `9deea1b0b8ab432484ba4e2253ec6e2cce21a0d6`，P28 双目与原生一致性已实测 | 保留作为对照 |
 | `p28a-async-multicamera` | 冻结 `4e9d2126dc8b1f084107305549036eb66052206e`；真实同包三目相对闭合 6.97° / 0.527m | 保留为新基线 |
-| `p28b-bias-tof` | **当前候选**：独立启动 bias prior、ToF 观测及联合平面高度 | 默认关闭；标定、原生测试、A/B、A7Z 待验收 |
+| `p28b-bias-tof` | 冻结 `aed76c91ec56d89a6857bce1d43a99e1c3d439fc`，实测 prior 未采纳 | 保留 |
+| `p28c-hardware-bringup` | **当前候选**：bias/ToF 诊断及粗外参验证 | A7Z 台架和真实 ToF 数据待复测 |
 | 将来 `deepseek/p27-<topic>` | 额外候选，父 SHA 必须用户确认 | 审查后按证据选择 |
 
 当前入口：[P28-A](reviews/P28A_20261228.md)、[P28 迁移/测试](reviews/P28_20261227.md)、[P27-C 复核报告](reviews/P27C_20261227.md)、[P27-B 复核报告与启动](reviews/P27B_20261227.md)、[P27-A 历史](reviews/P27A_20261226.md)、[交接](DEVELOPMENT_HANDOFF.md)、[ToF 后续](TOF_HANDOFF.md)。

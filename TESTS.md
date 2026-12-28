@@ -1,5 +1,9 @@
 # 验证记录
 
+## P28-C（2026-12-28）
+[P28-B 实包复核与 A7Z 指令](docs/reviews/P28C_20261228.md)：prior 未生效且 ToF off。新增 p28c_tof_mount_audit、bias 拒绝计数测试；合成测试和 vendor/config 审计通过，ROS2 原生构建及实机仍未执行。
+
+
 ## P28-B 验证（2026-12-28）
 [实测复盘、A/B 与 ToF 验收](docs/reviews/P28B_20261228.md)。新增 p28b_tof_and_bias_models、p28b_tof_plane_calibration、p28b_native_tof_covariance，覆盖 axial/radial 4/8、鲁棒平面、坏帧、队列去重、JPL Jacobian/gauge、先验证据及多姿态标定。native 测试需完整 OpenVINS 构建；本地缺依赖，未运行。待实测外参/时间、精度、失效与 A7Z。
 

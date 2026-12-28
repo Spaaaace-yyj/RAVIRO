@@ -1,5 +1,9 @@
 # RAVIRO
 
+## P28-C A7Z 实机接入候选（当前）
+P28-B bias 实测 no_static_evidence，实际未更新；相对第二圈 0.520m / 7.27°。冻结 P28-B，P28-C 增加 bias/ToF 拒绝诊断、分相机耗时、8s 可选 live prior 搜索及 cam2 粗外参方向验证工具；不改原生估计器和门限。参见 [P28-C](docs/reviews/P28C_20261228.md) 与 [ToF 标定](docs/TOF_CALIBRATION.md)。台架/手持拆桨验收，未经实物与 A7Z 验证不用于闭环。
+
+
 ## P28-B 启动零偏先验与 TOFSense-M（当前独立候选）
 P28-A 三目真实同包第二圈相对闭合 XY 0.243m、3D 0.527m、yaw 6.97°。冻结 P28-A，从其派生 p28b-bias-tof；新增可消融启动静止 gyro prior、ToF observe / 已核实外参后 fuse（默认都关闭），将未知局部平面高程增广到 native OpenVINS 状态。详见 [P28-B 复盘与启动](docs/reviews/P28B_20261228.md) 和 [ToF 标定](docs/TOF_CALIBRATION.md)。真实增益、原生构建与 A7Z 未验收，禁止用于飞控。
 

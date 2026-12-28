@@ -122,6 +122,7 @@ if(BUILD_TESTING)
                     RESULT_VARIABLE RAVIRO_NUMPY OUTPUT_QUIET ERROR_QUIET)
     if(RAVIRO_NUMPY EQUAL 0)
       add_test(NAME p28b_tof_plane_calibration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/p28b_calibration.py)
+      add_test(NAME p28c_tof_mount_audit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/p28c_mount.py)
     endif()
     add_test(NAME p27_capture_replay_contract
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/p27_cli.py
