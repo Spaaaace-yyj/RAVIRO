@@ -23,6 +23,14 @@ for line in (base/'P28D_PATCHED_BLOBS.txt').read_text().splitlines():
     assert path not in patched_d and patched[path][1]==old,path
     patched_d[path]=(old,new)
 assert set(patched_d)=={'ov_msckf/src/core/VioManager.cpp','ov_msckf/src/core/VioManager.h'}
+patched_e={}
+for line in (base/'P28E_PATCHED_BLOBS.txt').read_text().splitlines():
+    old,new,path=line.split('  ',2)
+    assert path not in patched_e,path
+    patched_e[path]=(old,new)
+assert set(patched_e)=={
+    'ov_core/src/track/TrackKLT.cpp','ov_core/src/track/TrackKLT.h','ov_core/src/utils/sensor_data.h',
+    'ov_msckf/src/core/VioManager.h','ov_msckf/src/state/Propagator.cpp','ov_msckf/src/state/Propagator.h'}
 for line in (base/'UPSTREAM_BLOBS.txt').read_text().splitlines():
     expected,path=line.split('  ',1)
     if path in patched:
@@ -31,6 +39,10 @@ for line in (base/'UPSTREAM_BLOBS.txt').read_text().splitlines():
         expected=new
     if path in patched_d:
         old,new=patched_d[path]
+        assert old==expected,path
+        expected=new
+    if path in patched_e:
+        old,new=patched_e[path]
         assert old==expected,path
         expected=new
     data=(base/path).read_bytes()
@@ -70,3 +82,9 @@ assert rt['tof.mode']=='off' and type(rt['tof.mode']) is str
 assert rt['realtime.independent_fast'] is True and rt['realtime.active_visualization'] is False
 assert rt['realtime.camera_deadline_ms']>=rt['reorder_ms']+40
 print('P28 calibration, matched profiles, P28-A and chained P28-D vendor patches verified')
+
+e=read(ROOT/'config/p28e_a7z_robust.yaml')['raviro_openvins']['ros__parameters']
+assert all(e[k]==v for k,v in rt.items())
+assert e['robust.static_start'] and e['robust.impact_noise'] and e['robust.health_gate']
+assert e['realtime.prepare_ahead'] and not e['bias.startup_prior']
+print('P28-E opt-in profile and chained vendor blob contract verified')

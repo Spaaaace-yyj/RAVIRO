@@ -5,6 +5,8 @@
 #include "rate_gate.h"
 #include "fast_prediction.h"
 #include "bias_update.h"
+#include "robust_policy.h"
+#include "track/TrackKLT.h"
 #include "tof_fusion.h"
 #include "core/VioManager.h"
 #include "core/VioManagerOptions.h"
@@ -61,6 +63,24 @@ builtin_interfaces::msg::Time timestamp(double t) {
 class ObservableVio : public ov_msckf::VioManager {
  public:
   explicit ObservableVio(ov_msckf::VioManagerOptions& o):VioManager(o){}
+  void enable_static_start(double window) {
+    BiasPriorOptions o;
+    o.window_sec=window;o.search_sec=INFINITY;
+    o.require_shared_tracks=true;o.camera_gap=.16;o.imu_gap=.03;o.endpoint_gap=.025;
+    o.gyro_rms_max=.025;o.gyro_peak_max=.12;o.accel_rms_max=.20;o.accel_peak_max=.60;
+    o.sigma_floor=.003;
+    static_start_=std::make_unique<StartupBias>(o);
+    // Native jerk initializer only budgets 25 tracks/camera in three-camera
+    // config. Keep more candidates for persistent common stereo evidence;
+    // restore the exact native runtime budget when the seed is accepted.
+    const int per_camera=params.num_pts/params.state_options.num_cameras;
+    trackFEATS->set_num_features(std::max(params.init_options.init_max_features/params.state_options.num_cameras,
+                                         std::min(50,per_camera)));
+  }
+  void static_imu(const ov_core::ImuData& imu) {
+    if(static_start_&&!is_initialized_vio)static_start_->imu(imu.timestamp,imu.wm,imu.am);
+  }
+  const StartupBias* static_evidence()const{return static_start_.get();}
   StereoPixels stereo_pixels() {
     StereoPixels result;
     const auto obs=trackFEATS->get_last_obs();
@@ -82,6 +102,43 @@ class ObservableVio : public ov_msckf::VioManager {
     }
     return counts;
   }
+ protected:
+  bool try_to_initialize(const ov_core::CameraData& message) override {
+    if(!static_start_)return VioManager::try_to_initialize(message);
+    // Only front stereo, same calibrated IMU clock; do not initialize
+    // from down-only frames, jerk, or IMU-only stillness.
+    if(message.sensor_ids.size()!=2||message.sensor_ids[0]!=0||message.sensor_ids[1]!=1)return false;
+    const double offset=state->_calib_dt_CAMtoIMU->value()(0);
+    static_start_->front(message.timestamp+offset,stereo_pixels(),params.gravity_mag);
+    const auto& prior=static_start_->prior();
+    if(!prior)return false;
+    const auto& p=*prior;
+    const double t=p.end-offset;
+    if(!(t<message.timestamp))throw std::runtime_error("static init requires preceding IMU anchor");
+    const Eigen::Matrix3d R=stationary_rotation(p.accel_mean);
+    const Eigen::Vector3d z=R.col(2);
+    Eigen::Matrix<double,16,1> value=Eigen::Matrix<double,16,1>::Zero();
+    value.head<4>()=ov_core::rot_2_quat(R);
+    value.segment<3>(10)=p.mean;
+    value.tail<3>()=p.accel_mean-params.gravity_mag*z;
+    // Conservative tilt/bias covariance. Global p/yaw are arbitrary gauges,
+    // not observed world coordinates. Cross-axis accel bias is unobservable.
+    Eigen::Matrix<double,15,15> cov=Eigen::Matrix<double,15,15>::Zero();
+    cov.diagonal().segment<3>(0).setConstant(.04*.04);
+    cov.diagonal().segment<3>(3).setConstant(.05*.05);
+    cov.diagonal().segment<3>(6).setConstant(.03*.03);
+    cov.diagonal().segment<3>(9)=p.variance;
+    cov.diagonal().segment<3>(12).setConstant(.15*.15);
+    state->_imu->set_value(value);state->_imu->set_fej(value);
+    ov_msckf::StateHelper::set_initial_covariance(state,cov,{state->_imu});
+    state->_timestamp=t;startup_time=t;
+    trackFEATS->get_feature_database()->cleanup_measurements(t);
+    trackFEATS->set_num_features(params.num_pts/params.state_options.num_cameras);
+    propagator->invalidate_cache();
+    return true;
+  }
+ private:
+  std::unique_ptr<StartupBias> static_start_;
 };
 
 class Node final:public rclcpp::Node {
@@ -144,6 +201,23 @@ class Node final:public rclcpp::Node {
     // Native histogram/CLAHE allocate their own persistent tracking image.
     // NONE can retain ROS-backed pixels after this queue entry is destroyed.
     share_input_=share_input_&&options_.histogram_method!=ov_core::TrackBase::NONE;
+    for(auto& x:prep_sum_)x.store(0.);
+    for(auto& x:prep_count_)x.store(0);
+    for(auto& x:prep_deadline_drop_)x.store(0);
+    prepare_ahead_=declare_parameter<bool>("realtime.prepare_ahead",false);
+    if(prepare_ahead_&&options_.downsample_cameras)
+      throw std::runtime_error("prepared KLT requires native-resolution images");
+    static_start_=declare_parameter<bool>("robust.static_start",false);
+    static_window_=declare_parameter<double>("robust.static_window_sec",1.4);
+    impact_adapt_=declare_parameter<bool>("robust.impact_noise",false);
+    health_gate_=declare_parameter<bool>("robust.health_gate",false);
+    candidates_=declare_parameter<bool>("robust.publish_candidates",false);
+    impact_accel_=declare_parameter<double>("robust.impact_accel_mps2",30.);
+    impact_gyro_=declare_parameter<double>("robust.impact_gyro_rad_s",8.);
+    if(!std::isfinite(static_window_)||static_window_<.8||static_window_>2.||
+       !std::isfinite(impact_accel_)||impact_accel_<15.||impact_accel_>100.||
+       !std::isfinite(impact_gyro_)||impact_gyro_<3.||impact_gyro_>30.)
+      throw std::runtime_error("invalid P28-E robust configuration");
     deadline_ms_=declare_parameter<double>("realtime.camera_deadline_ms",0.);
     imu_priority_ms_=declare_parameter<double>("realtime.imu_priority_ms",0.);
     fast_anchor_ms_=declare_parameter<double>("realtime.fast_anchor_max_ms",400.);
@@ -177,7 +251,18 @@ class Node final:public rclcpp::Node {
     if(independent_fast_&&(options_.state_options.do_calib_imu_intrinsics||
                           options_.try_zupt||tof_fusion_))
       throw std::runtime_error("P28-D independent prediction requires fixed IMU intrinsics, ZUPT off, ToF off/observe");
+    if(static_start_&&(bias_prior_||options_.try_zupt||options_.init_options.init_dyn_use||
+        options_.state_options.do_calib_imu_intrinsics||options_.state_options.do_calib_imu_g_sensitivity||
+        (ov_msckf::State::Dm(options_.state_options.imu_model,options_.vec_dw)-Eigen::Matrix3d::Identity()).norm()>1e-8||
+        (ov_msckf::State::Dm(options_.state_options.imu_model,options_.vec_da)-Eigen::Matrix3d::Identity()).norm()>1e-8||
+        options_.vec_tg.norm()>1e-8||
+        (ov_core::quat_2_Rot(options_.q_ACCtoIMU)-Eigen::Matrix3d::Identity()).norm()>1e-8||
+        (ov_core::quat_2_Rot(options_.q_GYROtoIMU)-Eigen::Matrix3d::Identity()).norm()>1e-8))
+      throw std::runtime_error("P28-E static start requires identity fixed IMU calibration, native ZUPT/dynamic init and startup prior off");
+    if(health_gate_&&(!independent_fast_||tof_fusion_))
+      throw std::runtime_error("P28-E health gate currently requires independent fast and ToF off/observe");
     app_=std::make_unique<ObservableVio>(options_);
+    if(static_start_)app_->enable_static_start(static_window_);
     app_->set_raviro_active_visualization(active_viz_);
     if(independent_fast_)
       predictor_=std::make_unique<FastPrediction>(options_.state_options,options_.imu_noises,
@@ -187,6 +272,11 @@ class Node final:public rclcpp::Node {
     odom_=create_publisher<Odom>("/raviro/odometry",10);
     fast_=create_publisher<Odom>("/raviro/imu_propagate",10);
     diagnostics_=create_publisher<std_msgs::msg::String>("/raviro/p28_diagnostics",10);
+    if(health_gate_)health_pub_=create_publisher<std_msgs::msg::String>("/raviro/p28_health",10);
+    if(candidates_){
+      candidate_odom_=create_publisher<Odom>("/raviro/odometry_untrusted",10);
+      candidate_fast_=create_publisher<Odom>("/raviro/imu_propagate_untrusted",10);
+    }
     tracks_=create_publisher<Image>("/raviro/debug/openvins_tracks",rclcpp::SensorDataQoS());
     rclcpp::SubscriptionOptions imu_options;
     if(parallel_input_) {
@@ -414,7 +504,22 @@ class Node final:public rclcpp::Node {
         failed_=true;
         RCLCPP_ERROR(get_logger(),"P28 IMU queue overflow: stopping estimator, never skip IMU samples silently");
       }else{
-        last_imu_input_=d.timestamp;imus_.push_back(d);
+        if(impact_adapt_||health_gate_){
+          const auto noise=impact_noise(d.wm,d.am,impact_accel_,impact_gyro_);
+          const bool gap=std::isfinite(last_imu_input_)&&d.timestamp-last_imu_input_>fast_gap_ms_*1e-3;
+          if(noise.impact||gap){
+            std::lock_guard<std::mutex> output(health_output_mtx_);
+            if(noise.impact){latest_impact_=d.timestamp;++impact_samples_;}
+            if(gap){latest_gap_=d.timestamp;++imu_gaps_;}
+            const bool was_valid=pose_valid_.exchange(false);
+            fast_valid_=false;
+            if(was_valid&&health_pub_)send_health(d.timestamp,gap?"imu_gap_pending":"impact_pending");
+          }
+          if(impact_adapt_){
+            d.raviro_gyro_var_scale=noise.gyro;d.raviro_accel_var_scale=noise.accel;
+          }
+        }
+        last_imu_input_=d.timestamp;raw_time_=d.timestamp;imus_.push_back(d);
         if(independent_fast_)fast_imus_.push_back(d);
       }
     }
@@ -436,6 +541,13 @@ class Node final:public rclcpp::Node {
     }
     QueuedCamera queued; auto& d=queued.data;
     d.timestamp=group==0?raw:Queue::retime(raw,offset_[2],common_);
+    if(prepare_ahead_&&deadline_ms_>0.){
+      std::lock_guard<std::mutex> l(mtx_);
+      if(stop_||failed_)return;
+      if(last_imu_input_-(d.timestamp+common_)>deadline_ms_*1e-3){
+        ++prep_deadline_drop_[group];return;
+      }
+    }
     try {
       for(int i=0;i<(b?2:1);++i) {
         const auto& msg=i==0?a:b;
@@ -448,6 +560,14 @@ class Node final:public rclcpp::Node {
         else d.images.push_back(view->image.clone());
         d.masks.push_back(options_.use_mask?options_.masks.at(id):
             (share_input_?empty_masks_[id]:cv::Mat(cv::Mat::zeros(view->image.size(),CV_8UC1))));
+      }
+      if(prepare_ahead_){
+        const auto start=Clock::now();
+        ov_core::TrackKLT::prepare_camera(d,options_.histogram_method);
+        const double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        // Camera callbacks are serialized; atomics for worker diagnostics.
+        prep_sum_[group].store(prep_sum_[group].load()+ms);
+        ++prep_count_[group];
       }
     }catch(const std::exception& e){
       ++bad_image_[group]; RCLCPP_WARN(get_logger(),"P28 camera %d: %s",group,e.what());return;
@@ -496,8 +616,11 @@ class Node final:public rclcpp::Node {
           const auto& stages=app_->get_raviro_stage_ms();
           for(size_t i=0;i<stages.size();++i)
             stage_sum_[cam->group][i]+=std::max(0.,stages[i]);
-          auto c=app_->tracks_at(cam->stamp);
-          for(int id:cam->value.data.sensor_ids) track_counts_[id]=c[id];
+          if(!prepare_ahead_||cam->stamp-last_track_scan_[cam->group]>=.5) {
+            const auto c=app_->tracks_at(cam->stamp);
+            for(int id:cam->value.data.sensor_ids) track_counts_[id]=c[id];
+            last_track_scan_[cam->group]=cam->stamp;
+          }
           const auto s=app_->get_state();
           if(app_->initialized() && s->_timestamp>last_backend_) publish_backend();
           if(debug_&&tracks_->get_subscription_count()) {
@@ -515,6 +638,7 @@ class Node final:public rclcpp::Node {
         }else if(have_imu) {
           if(!std::isfinite(last_imu_))first_imu_=imu.timestamp;
           last_imu_=imu.timestamp;
+          app_->static_imu(imu);
           app_->feed_measurement_imu(imu);
           if(bias_prior_&&!bias_prior_done_&&!app_->initialized())bias_prior_->imu(imu.timestamp,imu.wm,imu.am);
           if(tof_fusion_){
@@ -535,6 +659,7 @@ class Node final:public rclcpp::Node {
       RCLCPP_ERROR(get_logger(),"P28 estimator stopped: %s",e.what());
     }
     if(failed_) {
+      if(health_gate_){std::lock_guard<std::mutex> output(health_output_mtx_);pose_valid_=false;fast_valid_=false;send_health(last_imu_,"failed");}
       std_msgs::msg::String m;m.data="FAILED: estimator stopped, inspect log; no further odometry";diagnostics_->publish(m);
     }
   }
@@ -544,6 +669,25 @@ class Node final:public rclcpp::Node {
     m.pose.pose.orientation.x=q.x(); m.pose.pose.orientation.y=q.y();
     m.pose.pose.orientation.z=q.z(); m.pose.pose.orientation.w=q.w();
     m.pose.pose.position.x=p.x();m.pose.pose.position.y=p.y();m.pose.pose.position.z=p.z();
+  }
+  void send_health(double t,const char* reason) {
+    if(!health_pub_)return;
+    std_msgs::msg::String msg;
+    std::ostringstream out;
+    const auto mode=health_mode_.load();
+    out<<std::fixed<<std::setprecision(6)<<"stamp_imu="<<std::max(t,raw_time_.load())<<" state="
+       <<health_name(failed_?Health::LOST:(!pose_valid_.load()&&mode==Health::TRACKING?Health::DEGRADED:mode))
+       <<" pose_valid="<<int(pose_valid_.load()&&!failed_)<<" prediction_valid="<<int(fast_valid_.load()&&!failed_)
+       <<" epoch="<<health_epoch_.load()<<" reason="<<reason
+       <<" last_support="<<support_stamp_.load()<<" last_impact="<<latest_impact_.load()
+       <<" last_gap="<<latest_gap_.load()<<" approved_anchor="<<approved_anchor_.load();
+    msg.data=out.str();health_pub_->publish(msg);
+  }
+  // Access only holding health_output_mtx_. No queue lock may be acquired here.
+  bool trusted(double t,double anchor) {
+    return !health_gate_||(pose_valid_.load()&&anchor>=approved_anchor_.load()&&
+      latest_impact_.load()<=approved_anchor_.load()&&latest_gap_.load()<=approved_anchor_.load()&&
+      t-support_stamp_.load()<=.40);
   }
   void publish_backend() {
     const auto s=app_->get_state();
@@ -565,7 +709,33 @@ class Node final:public rclcpp::Node {
       {std::lock_guard<std::mutex> l(mtx_);pending_fast_=snapshot;}
       fast_cv_.notify_one();
     }
-    if(!failed_)odom_->publish(m);
+    if(health_gate_){
+      const auto& fc=app_->get_raviro_fusion_counters();
+      const size_t total=fc.msckf_accepted[0]+fc.msckf_accepted[1]+fc.slam_accepted[0]+fc.slam_accepted[1];
+      const size_t accepted=total-last_accepted_;last_accepted_=total;
+      const double t=s->_timestamp+common_;
+      if(!health_epoch_.load())health_epoch_=static_cast<int64_t>(std::llround((app_->initialized_time()+common_)*1e9));
+      const Eigen::Vector3d gravity_axis=s->_imu->Rot().col(2);
+      const Eigen::Matrix3d tilt_project=Eigen::Matrix3d::Identity()-gravity_axis*gravity_axis.transpose();
+      const double tilt_var=(tilt_project*cov.bottomRightCorner<3,3>()*tilt_project).trace();
+      std::lock_guard<std::mutex> output(health_output_mtx_);
+      const double gap=latest_gap_.load();
+      const auto mode=health_.observe(t,accepted,latest_impact_.load(),
+          gap>app_->initialized_time()+common_?gap:-INFINITY,
+          std::sqrt(cov.topLeftCorner<3,3>().trace()),
+          std::sqrt(vcov.trace()),std::sqrt(std::max(0.,tilt_var)));
+      health_mode_=mode;support_stamp_=health_.last_support();
+      // The first newly qualified posterior is a barrier for the fast worker;
+      // don't publish a prediction from a pre-recovery snapshot.
+      const double now=raw_time_.load();
+      const bool fresh=now-t<=fast_anchor_ms_*1e-3&&now-support_stamp_.load()<=.40;
+      if(mode==Health::TRACKING&&fresh&&!pose_valid_.load())approved_anchor_=t;
+      pose_valid_=mode==Health::TRACKING&&fresh;
+      if(!pose_valid_)fast_valid_=false;
+      if(!failed_&&trusted(t,t))odom_->publish(m);
+      send_health(t,"backend");
+    }else if(!failed_)odom_->publish(m);
+    if(!failed_&&candidate_odom_&&candidate_odom_->get_subscription_count())candidate_odom_->publish(m);
   }
   void publish_fast(double t) {
     // Upstream fast propagation and native one-second post-init guard.
@@ -573,9 +743,9 @@ class Node final:public rclcpp::Node {
     Eigen::Matrix<double,13,1> x;
     Eigen::Matrix<double,12,12> c;
     if(!app_->get_propagator()->fast_state_propagate(app_->get_state(),t,x,c))return;
-    send_fast(t,x,c);
+    send_fast(t,x,c,t);
   }
-  void send_fast(double t,const Eigen::Matrix<double,13,1>& x,const Eigen::Matrix<double,12,12>& c) {
+  bool send_fast(double t,const Eigen::Matrix<double,13,1>& x,const Eigen::Matrix<double,12,12>& c,double anchor) {
     if(!x.allFinite()||!c.allFinite())throw std::runtime_error("nonfinite propagated state");
     Odom m; pose(m,x.segment<4>(0),x.segment<3>(4),t);
     m.twist.twist.linear.x=x(7);m.twist.twist.linear.y=x(8);m.twist.twist.linear.z=x(9);
@@ -584,7 +754,21 @@ class Node final:public rclcpp::Node {
     for(int i=0;i<6;++i)for(int j=0;j<6;++j){
       m.pose.covariance[6*i+j]=c(map[i],map[j]);m.twist.covariance[6*i+j]=c(i+6,j+6);
     }
-    if(!failed_) {last_fast_=t;fast_->publish(m);}
+    if(failed_)return false;
+    last_fast_=t;
+    if(candidate_fast_&&candidate_fast_->get_subscription_count())candidate_fast_->publish(m);
+    if(!health_gate_){fast_->publish(m);return true;}
+    std::lock_guard<std::mutex> output(health_output_mtx_);
+    if(!trusted(t,anchor)){
+      const bool was_fast=fast_valid_.exchange(false);
+      const bool expired=t-support_stamp_.load()>.40&&pose_valid_.exchange(false);
+      if(was_fast||expired)send_health(t,"visual_support_or_anchor");
+      return false;
+    }
+    if(failed_)return false;
+    fast_->publish(m);
+    if(!fast_valid_.exchange(true))send_health(t,"fast_requalified");
+    return true;
   }
   void work_fast() {
     try {
@@ -612,14 +796,27 @@ class Node final:public rclcpp::Node {
           if(result==FastResult::Stale)++fast_stale_;
           else if(result==FastResult::Gap)++fast_gap_;
           else if(result==FastResult::Unbracketed)++fast_unbracketed_;
+          if(health_gate_){
+            std::lock_guard<std::mutex> output(health_output_mtx_);
+            const bool was_fast=fast_valid_.exchange(false);
+            const bool expired=t-support_stamp_.load()>.40&&pose_valid_.exchange(false);
+            if(was_fast||expired)send_health(t,"fast_prediction_unavailable");
+          }
           continue;
         }
         // Suppress catch-up bursts when this worker itself gets descheduled.
         {std::lock_guard<std::mutex> l(mtx_);
           if(stop_||failed_)break;
-          if(last_imu_input_-t>fast_lag_ms_*1e-3){++fast_overage_;continue;}}
+          if(last_imu_input_-t>fast_lag_ms_*1e-3){
+            ++fast_overage_;
+            if(health_gate_){
+              std::lock_guard<std::mutex> output(health_output_mtx_);
+              if(fast_valid_.exchange(false))send_health(t,"fast_overage");
+            }
+            continue;
+          }}
         fast_predict_ms_.store(std::chrono::duration<double,std::milli>(Clock::now()-start).count());
-        send_fast(t,x,c);++fast_published_;
+        if(send_fast(t,x,c,predictor_->anchor()))++fast_published_;
       }
     }catch(const std::exception& e) {
       {std::lock_guard<std::mutex> l(mtx_);failed_=true;}
@@ -692,6 +889,26 @@ class Node final:public rclcpp::Node {
         <<" bias_prior_sigma="<<bias_prior_sigma_.x()<<","<<bias_prior_sigma_.y()<<","<<bias_prior_sigma_.z()
         <<std::setprecision(3);
     }
+    if(static_start_){
+      const auto& e=app_->static_evidence()->evidence();
+      const auto& p=app_->static_evidence()->prior();
+      s<<" static_start="<<(p?"seeded":"waiting")<<" static_frames="<<e.stereo_frames
+       <<" static_anchor_resets="<<e.anchor_resets<<" static_track_reject="<<e.track_reject
+       <<" static_pixel_reject="<<e.pixel_reject<<" static_imu_motion_reject="<<e.imu_motion_reject
+       <<" static_imu_span_reject="<<e.imu_span_reject<<" static_imu_gap_reject="<<e.imu_gap_reject;
+      if(p)s<<" static_samples="<<p->samples<<" static_bg="<<p->mean.transpose();
+    }
+    s<<" health="<<(health_gate_?health_name(health_mode_.load()):"off")
+     <<" pose_valid="<<int(pose_valid_.load())<<" impact_samples="<<impact_samples_.load()
+     <<" imu_gaps="<<imu_gaps_.load()<<" prepared="<<int(prepare_ahead_)
+     <<" prep_mean_ms_by_group="<<prep_sum_[0].load()/std::max(size_t(1),prep_count_[0].load())
+     <<","<<prep_sum_[2].load()/std::max(size_t(1),prep_count_[2].load());
+    s<<" prep_deadline_drop="<<prep_deadline_drop_[0].load()<<","<<prep_deadline_drop_[2].load()
+     <<" prediction_valid="<<int(fast_valid_.load());
+    if(health_gate_) {
+      std::lock_guard<std::mutex> output(health_output_mtx_);
+      send_health(last_imu_,app_->initialized()?"heartbeat":"initializing");
+    }
     s<<" tof_mode="<<tof_mode_;
     if(tof_fusion_){
       const auto& f=tof_fusion_->stats();
@@ -745,6 +962,21 @@ class Node final:public rclcpp::Node {
   bool debug_=false,stop_=false,async_landmarks_=false;
   std::unique_ptr<RateGate> front_rate_,down_rate_;
   bool independent_fast_=false,active_viz_=true,parallel_input_=false,share_input_=false;
+  bool static_start_=false,impact_adapt_=false,health_gate_=false,candidates_=false,prepare_ahead_=false;
+  double static_window_=1.4,impact_accel_=30.,impact_gyro_=8.;
+  HealthMonitor health_;
+  size_t last_accepted_=0;
+  std::atomic<Health> health_mode_{Health::WARMUP};
+  std::atomic<bool> pose_valid_{false},fast_valid_{false};
+  std::atomic<int64_t> health_epoch_{0};
+  std::atomic<double> latest_impact_{-INFINITY},latest_gap_{-INFINITY},raw_time_{-INFINITY},approved_anchor_{-INFINITY},support_stamp_{-INFINITY};
+  std::atomic<size_t> impact_samples_{0},imu_gaps_{0};
+  std::mutex health_output_mtx_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr health_pub_;
+  rclcpp::Publisher<Odom>::SharedPtr candidate_odom_,candidate_fast_;
+  std::array<std::atomic<double>,3> prep_sum_{};
+  std::array<std::atomic<size_t>,3> prep_count_{},prep_deadline_drop_{};
+  std::array<double,3> last_track_scan_{-INFINITY,-INFINITY,-INFINITY};
   std::array<cv::Mat,3> empty_masks_;
   rclcpp::CallbackGroup::SharedPtr imu_group_;
   double deadline_ms_=0.,imu_priority_ms_=0.,fast_anchor_ms_=400.,fast_gap_ms_=80.,fast_lag_ms_=40.;

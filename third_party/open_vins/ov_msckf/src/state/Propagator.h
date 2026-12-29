@@ -160,6 +160,8 @@ public:
     data.timestamp = timestamp;
     data.am = (1 - lambda) * imu_1.am + lambda * imu_2.am;
     data.wm = (1 - lambda) * imu_1.wm + lambda * imu_2.wm;
+    data.raviro_gyro_var_scale = std::max(imu_1.raviro_gyro_var_scale, imu_2.raviro_gyro_var_scale);
+    data.raviro_accel_var_scale = std::max(imu_1.raviro_accel_var_scale, imu_2.raviro_accel_var_scale);
     return data;
   }
 

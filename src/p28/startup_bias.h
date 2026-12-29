@@ -19,6 +19,7 @@ struct GyroPrior {
   double start=0., end=0.;
   Eigen::Vector3d mean=Eigen::Vector3d::Zero(), variance=Eigen::Vector3d::Zero();
   size_t samples=0;
+  Eigen::Vector3d accel_mean=Eigen::Vector3d::Zero();
 };
 using Pixels=std::map<size_t,Eigen::Vector2d>;
 using StereoPixels=std::array<Pixels,2>;
@@ -26,6 +27,8 @@ struct BiasPriorOptions {
   double window_sec=.9, search_sec=4., sigma_floor=.0007, age_sigma=.00015;
   double median_px=1., p90_px=2.5;
   size_t min_tracks=12;
+  double camera_gap=.10, imu_gap=.04, endpoint_gap=INFINITY;
+  bool require_shared_tracks=false;
   double gyro_mean_max=.025, gyro_rms_max=.055, gyro_peak_max=.18;
   double accel_rms_max=.30, accel_peak_max=.8, gravity_error=.25;
 };
@@ -53,7 +56,7 @@ class StartupBias {
     // In addition to frame-to-frame quietness, compare against the original
     // anchor, so persistent slow translation is not treated as immobility.
     bool reset=!std::isfinite(anchor_t_);
-    if(!reset&&(t<=last_t_||t-last_t_>.10)){
+    if(!reset&&(t<=last_t_||t-last_t_>o_.camera_gap)){
       ++evidence_.time_gaps;reset=true;
     }
     if(!reset)reset=!quiet(anchor_,px)||!quiet(last_,px);
@@ -64,8 +67,8 @@ class StartupBias {
     if(t-anchor_t_<o_.window_sec)return;
     const double begin=t-o_.window_sec;
     std::vector<Imu> v;
-    for(const auto& s:samples_)if(s.t>=begin&&s.t<=t)v.push_back(s);
-    if(v.size()<30||v.back().t-v.front().t<o_.window_sec-.04) {
+    for(const auto& s:samples_)if(s.t>=begin&&s.t<=t&&(!o_.require_shared_tracks||s.t<t-1e-6))v.push_back(s);
+    if(v.size()<30||v.back().t-v.front().t<o_.window_sec-.04||t-v.back().t>o_.endpoint_gap) {
       ++evidence_.imu_span_reject;anchor_=px;anchor_t_=t;return;
     }
     auto p=estimate(v,gravity);
@@ -91,6 +94,11 @@ class StartupBias {
  private:
   struct Imu {double t;Eigen::Vector3d w,a;};
   bool quiet(const StereoPixels& a,const StereoPixels& b){
+    if(o_.require_shared_tracks){
+      size_t shared=0;
+      for(const auto& p:a[0])if(a[1].count(p.first)&&b[0].count(p.first)&&b[1].count(p.first))++shared;
+      if(shared<o_.min_tracks){++evidence_.track_reject;return false;}
+    }
     for(size_t cam=0;cam<2;++cam){
       std::vector<double> d;
       for(const auto& p:a[cam]) {
@@ -111,7 +119,7 @@ class StartupBias {
     double sum=0.;size_t n=v.size();
     for(size_t i=1;i<n;++i){
       double dt=v[i].t-v[i-1].t;
-      if(!(dt>0&&dt<=.04)){++evidence_.imu_gap_reject;return {};}
+      if(!(dt>0&&dt<=o_.imu_gap)){++evidence_.imu_gap_reject;return {};}
       w+=dt*.5*(v[i-1].w+v[i].w);a+=dt*.5*(v[i-1].a+v[i].a);sum+=dt;
     }
     if(sum<=0){++evidence_.imu_other_reject;return {};}
@@ -133,7 +141,7 @@ class StartupBias {
     if(k<4){++evidence_.imu_other_reject;return {};}
     vv/=double(k*(k-1));
     vv=vv.array().max(o_.sigma_floor*o_.sigma_floor);
-    return GyroPrior{v.front().t,v.back().t,w,vv,n};
+    return GyroPrior{v.front().t,v.back().t,w,vv,n,a};
   }
   BiasPriorOptions o_;
   BiasEvidence evidence_;

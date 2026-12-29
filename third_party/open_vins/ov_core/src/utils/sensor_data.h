@@ -42,6 +42,9 @@ struct ImuData {
   /// Accelerometer reading, linear acceleration (m/s^2)
   Eigen::Matrix<double, 3, 1> am;
 
+  // P28-E optional raw-sample white-noise variance multipliers.
+  double raviro_gyro_var_scale = 1., raviro_accel_var_scale = 1.;
+
   /// Sort function to allow for using of STL containers
   bool operator<(const ImuData &other) const { return timestamp < other.timestamp; }
 };
@@ -65,6 +68,10 @@ struct CameraData {
 
   /// Tracking masks for each camera we have
   std::vector<cv::Mat> masks;
+
+  // P28-E immutable, optional ahead-of-time KLT preprocessing.
+  std::vector<cv::Mat> raviro_prepared_images;
+  std::vector<std::vector<cv::Mat>> raviro_pyramids;
 
   /// Sort function to allow for using of STL containers
   bool operator<(const CameraData &other) const {

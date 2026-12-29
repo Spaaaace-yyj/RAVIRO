@@ -62,6 +62,14 @@ public:
    */
   void feed_new_camera(const CameraData &message) override;
 
+  // Pure preprocessing; safe to execute before enqueueing a camera message.
+  static void prepare_camera(CameraData &message, HistogramMethod method);
+
+private:
+  static void prepare_image(const cv::Mat &input, HistogramMethod method, cv::Mat &img,
+                            std::vector<cv::Mat> &pyramid);
+
+
 protected:
   /**
    * @brief Process a new monocular image
@@ -140,8 +148,8 @@ protected:
   int min_px_dist;
 
   // How many pyramid levels to track
-  int pyr_levels = 5;
-  cv::Size win_size = cv::Size(15, 15);
+  static constexpr int pyr_levels = 5;
+  inline static const cv::Size win_size = cv::Size(15, 15);
 
   // Last set of image pyramids
   std::map<size_t, std::vector<cv::Mat>> img_pyramid_last;

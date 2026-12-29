@@ -1,0 +1,31 @@
+raviro_openvins:
+  ros__parameters:
+    # Start at the proven P28-C reduced driver rates (15/10 Hz).
+    # Phase gate caps accepted camera rates, not hardware exposure rate.
+    front_rate_hz: 15.0
+    down_rate_hz: 10.0
+    down_phase_gate: true
+    reorder_ms: 70.0
+    camera_queue_limit: 16
+    realtime.independent_fast: true
+    realtime.active_visualization: false
+    realtime.parallel_input: true
+    realtime.share_input_images: true
+    realtime.camera_deadline_ms: 180.0
+    realtime.imu_priority_ms: 35.0
+    realtime.fast_anchor_max_ms: 400.0
+    realtime.fast_imu_gap_ms: 80.0
+    realtime.fast_publish_lag_ms: 40.0
+    fast_hz: 120.0
+    debug_images: false
+    tof.mode: "off"
+    # Independent ablation switches (P28-D remains default without this file).
+    bias.startup_prior: false
+    robust.static_start: true
+    robust.static_window_sec: 1.4
+    robust.impact_noise: true
+    robust.impact_accel_mps2: 30.0
+    robust.impact_gyro_rad_s: 8.0
+    robust.health_gate: true
+    robust.publish_candidates: true
+    realtime.prepare_ahead: true

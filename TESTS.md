@@ -1,5 +1,8 @@
 # 验证记录
 
+## P28-E（2026-12-29）
+[P28-E 报告](docs/reviews/P28E_20261229.md)：新增静止/冲击/健康 policy、原生传播噪声/PSD 与 KLT 金字塔一致性回归；隔离 native 数值、纯 C++、旧队列/模型、标定/vendor blob 链通过。完整 ROS/Humble、完整 native CTest、固定原始输入、A7Z/规划共载未运行；新健康停发和候选漂移须同时评估。
+
 ## P28-D（2026-12-28）
 [P28-C A7Z 延迟复算与 P28-D 测试](docs/reviews/P28D_20261228.md)。纯队列、YAML/vendor 链、隔离 native fast mean/covariance 与时钟及 gap/stale guard 通过。完整 native CTest（含无 active viz 三目融合）、ROS 构建、A7Z 实测/规划共载未运行。新 `tools/analyze_p28_latency.py` 不依赖 ROS/固定运动窗，测相对年龄和实际接收间隔。
 

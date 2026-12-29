@@ -1,5 +1,8 @@
 # RAVIRO v0.1 实现说明
 
+## P28-E：静止 seed、冲击量测不确定性与健康门控
+仅当同一静止窗口的前双目共同 ID/像素和 IMU 均通过才初始化 native G→I/FEJ/协方差，yaw 与平移为任意 gauge；不重复融合 prior。按原始 IMU 峰值给 gyro/accel white noise 方差乘数、插值取较保守端点，后端及 fast 一致地进入 GQGᵀ，未裁剪原始量测亦未假定已知 clipping mask。健康以 actual accepted corrections、时间与协方差判定，冲击降级、恢复要新视觉校正，严重失效锁存。KLT 预处理流水线不改变 native 像素/金字塔，DB/State仍单 owner。见 [P28-E](docs/reviews/P28E_20261229.md)。
+
 ## P28-D：独立实时预测与有界调度
 仅后端线程写 native EKF/feature DB，向私有 15D IMU State/Propagator 值拷贝后验和完整 IMU marginal covariance，并统一 IMU clock；独立原始 IMU 流仅预测，不反馈。以 anchor age、raw IMU gap 和 bracketing 门控，不伪造时间戳。另分离 ROS IMU callback、共享图像生命周期，关闭可选输出重建而不改量测数学；显式 deadline 丢图/IMU 优先，保留计数及回退。KLT 与后端仍单 owner。见 [P28-D](docs/reviews/P28D_20261228.md)。
 

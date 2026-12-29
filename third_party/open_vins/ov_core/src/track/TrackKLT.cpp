@@ -31,6 +31,28 @@
 
 using namespace ov_core;
 
+void TrackKLT::prepare_image(const cv::Mat &input, HistogramMethod method, cv::Mat &img,
+                             std::vector<cv::Mat> &pyramid) {
+  if (method == HistogramMethod::HISTOGRAM) {
+    cv::equalizeHist(input, img);
+  } else if (method == HistogramMethod::CLAHE) {
+    cv::createCLAHE(10.0, cv::Size(8, 8))->apply(input, img);
+  } else {
+    img = input;
+  }
+  cv::buildOpticalFlowPyramid(img, pyramid, win_size, pyr_levels);
+}
+
+void TrackKLT::prepare_camera(CameraData &message, HistogramMethod method) {
+  // Never reuse a previous output that might alias the raw input (NONE).
+  message.raviro_prepared_images.clear();
+  message.raviro_pyramids.clear();
+  message.raviro_prepared_images.resize(message.images.size());
+  message.raviro_pyramids.resize(message.images.size());
+  for (size_t i = 0; i < message.images.size(); ++i)
+    prepare_image(message.images[i], method, message.raviro_prepared_images[i], message.raviro_pyramids[i]);
+}
+
 void TrackKLT::feed_new_camera(const CameraData &message) {
 
   // Error check that we have all the data
@@ -53,22 +75,14 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
     size_t cam_id = message.sensor_ids.at(msg_id);
     std::lock_guard<std::mutex> lck(mtx_feeds.at(cam_id));
 
-    // Histogram equalize
     cv::Mat img;
-    if (histogram_method == HistogramMethod::HISTOGRAM) {
-      cv::equalizeHist(message.images.at(msg_id), img);
-    } else if (histogram_method == HistogramMethod::CLAHE) {
-      double eq_clip_limit = 10.0;
-      cv::Size eq_win_size = cv::Size(8, 8);
-      cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(eq_clip_limit, eq_win_size);
-      clahe->apply(message.images.at(msg_id), img);
-    } else {
-      img = message.images.at(msg_id);
-    }
-
-    // Extract image pyramid
     std::vector<cv::Mat> imgpyr;
-    cv::buildOpticalFlowPyramid(img, imgpyr, win_size, pyr_levels);
+    if (message.raviro_prepared_images.size() == num_images && message.raviro_pyramids.size() == num_images) {
+      img = message.raviro_prepared_images.at(msg_id);
+      imgpyr = message.raviro_pyramids.at(msg_id);
+    } else {
+      prepare_image(message.images.at(msg_id), histogram_method, img, imgpyr);
+    }
 
     // Save!
     img_curr[cam_id] = img;

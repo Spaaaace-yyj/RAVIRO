@@ -13,3 +13,5 @@ The rest of upstream (ROS wrappers, evaluation, datasets, docs) is not vendored.
 RAVIRO builds this source via cmake/openvins.cmake; ROS integration and calibration
 are maintained outside the vendored directory. The original OpenVINS authors
 and contributors retain copyright; RAVIRO additions are GPL-3.0-or-later.
+
+P28-E: opt-in virtual initialization hook, per-sample white-noise covariance metadata in native and fast propagation, and immutable prepared KLT image/pyramid support. See P28E_PATCHED_BLOBS.txt, docs/reviews/P28E_20261229.md. Original license and historical blob manifests are retained.
